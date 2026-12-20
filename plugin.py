@@ -98,7 +98,7 @@ DEFAULTS = {
     "reject_codes": ["403", "520", "521", "522", "523", "524", "525", "526", "527"],
     "probe_minutes": 5,
     "probe_refusals": 2,
-    "probe_skip": "",
+    "probe_skip": [],
     "speedtest_minutes": 60,
     "speedtest_failures": 2,
     "min_download": 30,
@@ -2332,7 +2332,7 @@ def exit_options(rows, countries, entries, saved):
     return options
 
 
-def build_fields(fields, servers, settings, rows=(), entries=None):
+def build_fields(fields, servers, settings, rows=(), entries=None, accounts=()):
     """Fields with their lists filled. Cities follow the saved Allowed countries."""
     fields = json.loads(json.dumps(fields))
     saved = lambda field: settings.get(field["id"], field.get("default"))  # noqa: E731
@@ -2350,6 +2350,8 @@ def build_fields(fields, servers, settings, rows=(), entries=None):
             field["options"] = city_options(servers, shown, names(field))
         elif field["id"] == BLOCKED_FIELD:
             field["options"] = exit_options(rows, shown, entries or {}, names(field))
+        elif field["id"] == "probe_skip":
+            field["options"] = _options(list(accounts), names(field))
         elif field["id"] == "reject_codes":
             codes = sorted(parse_codes(saved(field)) | set(REJECT_CODE_OPTIONS))
             field["options"] = _options([str(code) for code in codes], [])
@@ -2378,9 +2380,35 @@ def current_fields():
     except Exception:
         logger.exception("Could not read the blocked exits")
         entries = {}
+    try:
+        accounts = sorted({a.name.strip() for a in load_accounts() if a.name.strip()}, key=str.lower)
+    except Exception:
+        logger.exception("Could not read the accounts for the login-check skip list")
+        accounts = []
+    settings = migrate_probe_skip(settings, accounts)
     return build_fields(
-        fields, read_servers(), settings, read_server_rows(), entries,
+        fields, read_servers(), settings, read_server_rows(), entries, accounts,
     )
+
+
+def migrate_probe_skip(settings, accounts):
+    """The skip setting was typed text. Turn a saved text value into a list, using account
+    spelling where one matches, and store it so the multi-select can show it."""
+    value = settings.get("probe_skip")
+    if not isinstance(value, str):
+        return settings
+    by_lower = {a.lower(): a for a in accounts}
+    names = [by_lower.get(n, n) for n in dict.fromkeys(parse_exits(value))]
+    try:
+        from apps.plugins.models import PluginConfig
+
+        config = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
+        if config:
+            config.settings = {**(config.settings or {}), "probe_skip": names}
+            config.save(update_fields=["settings"])
+    except Exception:
+        logger.exception("Could not store the skip list as a list")
+    return {**settings, "probe_skip": names}
 
 
 def refill_options(loaded, fresh):
@@ -2447,7 +2475,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.8.5"
+    version = "1.8.5.1"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
