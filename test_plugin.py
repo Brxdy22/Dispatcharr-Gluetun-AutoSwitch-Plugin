@@ -2010,5 +2010,16 @@ class SlowVodIsTheProvider(unittest.TestCase):
         self.assertEqual(self.s.exit_wide([vod], 1e12, DEFAULTS), [vod])
 
 
+class ProbeSkip(unittest.TestCase):
+    ACCOUNTS = [P.Account("Alpha", "u", "n", "p", "ua"), P.Account("Beta", "u", "n", "p", "ua")]
+    def test_empty_default_skips_none(self):
+        self.assertEqual(P.DEFAULTS["probe_skip"], "")
+        self.assertEqual(P.probe_accounts_for(self.ACCOUNTS, P.DEFAULTS["probe_skip"]), self.ACCOUNTS)
+        self.assertEqual(P.probe_accounts_for(self.ACCOUNTS, None), self.ACCOUNTS)
+    def test_named_account_skipped(self):
+        got = P.probe_accounts_for(self.ACCOUNTS, " beta , other")
+        self.assertEqual([a.name for a in got], ["Alpha"])
+
+
 if __name__ == "__main__":
     unittest.main()

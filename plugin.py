@@ -97,6 +97,7 @@ DEFAULTS = {
     "reject_codes": ["403", "520", "521", "522", "523", "524", "525", "526", "527"],
     "probe_minutes": 5,
     "probe_refusals": 2,
+    "probe_skip": "",
     "speedtest_minutes": 60,
     "speedtest_failures": 2,
     "min_download": 30,
@@ -440,6 +441,12 @@ def load_accounts():
         ]
     finally:
         close_old_connections()
+
+
+def probe_accounts_for(accounts, skip):
+    """The accounts to login-check: all but those named in the skip setting (case-insensitive)."""
+    skipped = set(parse_exits(skip))
+    return [a for a in accounts if a.name.strip().lower() not in skipped]
 
 
 def route(urgent, polite, watching):
@@ -1941,7 +1948,7 @@ class Service:
             return []
         if now - self.probe_at >= minutes * 60:
             self.probe_at = now
-            self.run_probe(self.current_accounts(now))
+            self.run_probe(probe_accounts_for(self.current_accounts(now), settings.get("probe_skip")))
         if self.refused_streak >= needed:
             return [f"login refused in {self.refused_streak} checks in a row"]
         return []
@@ -2359,7 +2366,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.8.4.5"
+    version = "1.8.4.6"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
