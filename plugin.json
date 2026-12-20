@@ -1,6 +1,6 @@
 {
   "name": "Gluetun AutoSwitch",
-  "version": "1.9",
+  "version": "1.9.1",
   "manifest_version": 1,
   "capabilities": ["persistent_service", "network_listener", "outbound_network", "proxy_internals"],
   "description": "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, or a scheduled speed test falls below your minimums. Exits a provider refused are kept off for 30 days.",
@@ -204,6 +204,20 @@
       "type": "boolean",
       "default": true,
       "help_text": "Records OK or failed per account and exit (exit speed check, VOD refusals, VOD canary) for 7 days and prefers exits with a better record when picking the next one. Shown in Check status."
+    },
+    {
+      "id": "slow_live_check",
+      "label": "Move when one provider's live streams stay slow",
+      "type": "boolean",
+      "default": true,
+      "help_text": "If every live channel of one provider delivers under half of real time for the time below while someone watches, that provider is marked failed on this exit and the exit moves, unless every other exit it tried also failed. Follows the hourly limit and cooldown. Other providers staying fine does not stop it: it is that provider on this exit."
+    },
+    {
+      "id": "slow_live_seconds",
+      "label": "Slow live for (seconds)",
+      "type": "number",
+      "default": 90,
+      "help_text": "How long a provider's live channels must stay under half speed, on top of the measuring window, before it counts. 90 means two windows in a row."
     },
     {
       "id": "canary_after_move",

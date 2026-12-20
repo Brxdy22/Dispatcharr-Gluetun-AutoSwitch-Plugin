@@ -2139,5 +2139,38 @@ class ExitHealthTests(unittest.TestCase):
         self.assertTrue(P.held_back(many + [now - 200], now, 0, 3, proven=True))
 
 
+class SlowLive(unittest.TestCase):
+    names = {"1": "A", "2": "B"}.get
+
+    def test_one_provider_slow(self):
+        r = [{"kind": "live", "speed": 0.2, "profile": "1"}, {"kind": "live", "speed": 1.0, "profile": "2"}]
+        self.assertEqual(P.slow_live_accounts(r, self.names), {"A"})
+
+    def test_healthy_channel_clears_account(self):
+        r = [{"kind": "live", "speed": 0.2, "profile": "1"}, {"kind": "live", "speed": 1.0, "profile": "1"}]
+        self.assertEqual(P.slow_live_accounts(r, self.names), set())
+
+    def test_unmeasured_and_vod_ignored(self):
+        r = [{"kind": "live", "speed": None, "profile": "1"}, {"kind": "vod", "speed": 0.1, "profile": "1"}]
+        self.assertEqual(P.slow_live_accounts(r, self.names), set())
+
+    def test_other_exit_unknown_or_ok(self):
+        e = {"A|x": {"account": "A", "host": "x", "ok": False, "at": 100}}
+        self.assertTrue(P.another_exit_may_work(e, "A", "x", 200))
+        e["A|y"] = {"account": "A", "host": "y", "ok": True, "at": 100}
+        self.assertTrue(P.another_exit_may_work(e, "A", "x", 200))
+
+    def test_all_other_exits_failed(self):
+        e = {"A|y": {"account": "A", "host": "y", "ok": False, "at": 100}}
+        self.assertFalse(P.another_exit_may_work(e, "A", "x", 200))
+
+    def test_toast(self):
+        self.assertEqual(P.exit_toast("slow_live", {"account": "A", "city": "Z"})[0], "Provider slow")
+
+    def test_defaults(self):
+        self.assertTrue(P.DEFAULTS["slow_live_check"])
+        self.assertEqual(P.DEFAULTS["slow_live_seconds"], 90)
+
+
 if __name__ == "__main__":
     unittest.main()

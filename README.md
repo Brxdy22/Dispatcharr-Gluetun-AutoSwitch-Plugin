@@ -48,6 +48,7 @@ Keep this key private: `GET /v1/vpn/settings` returns your VPN private key. For 
 
 - **Remember which exits work for each account** (`exit_health`, on by default): records OK or failed per account and exit for 7 days, in a `health.json` file the plugin creates in its data folder, and prefers exits with a better record when picking the next one. Shown in **Check status**.
 - **Check VOD right after a move** (`canary_after_move`, on by default): about 45 seconds after a move, each account's VOD canary is asked through M3U Failover. If one is refused, the next best exit is tried at once, at most twice in 5 minutes, because providers hold a slot after a move.
+- **Move when one provider's live streams stay slow** (`slow_live_check`, on by default): if every live channel of one provider delivers under half of real time for `slow_live_seconds` (default 90) while someone watches, that provider is marked failed on this exit in exit health and the exit moves, unless every other exit it tried also failed. Other providers staying fast does not stop it. A "Provider slow" pop-up is shown. It follows the hourly limit and cooldown.
 - A failed exit check or canary skips the hourly switch limit, but never a hard cap of 6 switches an hour.
 - One provider refusing logins while the others log in is treated as that provider's problem, not the exit's, unless its VOD canary also failed. Repeated refusals are logged once per change, not every round.
 

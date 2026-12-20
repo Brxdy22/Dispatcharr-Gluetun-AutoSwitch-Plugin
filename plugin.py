@@ -90,6 +90,8 @@ DEFAULTS = {
     "vod_block_switch": True,
     "vod_check_minutes": 15,
     "exit_health": True,
+    "slow_live_check": True,
+    "slow_live_seconds": 90,
     "canary_after_move": True,
     "min_speed": 0.9,
     "window_seconds": 90,
@@ -192,6 +194,7 @@ EXIT_CACHE_SECONDS = 60  # an exit read this recently is trusted for a block
 VOD_END_GRACE_SECONDS = 180  # a player reconnects to seek and plays on from its buffer
 RECENT_MOVE_SECONDS = 30  # a request this soon after a move rides on it instead of moving again
 HEALTH_DAYS = 7  # an exit's record per account is forgotten after this long
+SLOW_LIVE_SPEED = 0.5  # delivered media seconds per wall second: under half of the expected rate
 STORM_CAP = 6  # urgent proofs (failed exit check, canary) skip the hourly limit, but never this one
 CANARY_AFTER_MOVE_SECONDS = 45  # the new exit's VOD canary runs this long after a move
 SLOT_HOLD_SECONDS = 300  # a provider may hold a slot this long after a move: don't chain moves inside it
@@ -632,6 +635,30 @@ def exit_scores(entries, now, days=HEALTH_DAYS):
             continue
         scores[entry["host"]] = scores.get(entry["host"], 0) + (1 if entry.get("ok") else -2)
     return scores
+
+
+def slow_live_accounts(readings, names):
+    """Accounts whose measured live channels are all under SLOW_LIVE_SPEED. names maps a
+    reading's profile to an account name. One healthy channel of the account clears it."""
+    slow, fine = set(), set()
+    for r in readings:
+        if r.get("kind") != "live" or r.get("speed") is None:
+            continue
+        account = names(r.get("profile"))
+        if not account:
+            continue
+        (slow if r["speed"] < SLOW_LIVE_SPEED else fine).add(account)
+    return slow - fine
+
+
+def another_exit_may_work(entries, account, host, now, days=HEALTH_DAYS):
+    """False only when this account has results on other exits and every one failed:
+    moving would have nowhere better to go. Unknown exits count as maybe."""
+    others = [
+        e for e in (entries or {}).values()
+        if e.get("account") == account and e.get("host") != host and now - float(e.get("at") or 0) < days * 86400
+    ]
+    return not others or any(e.get("ok") for e in others)
 
 
 def render_health(entries, now, limit=20):
@@ -1322,6 +1349,8 @@ def exit_toast(event, details):
         old = left.get("city") or next(iter(before.get("cities") or []), None) or "previous exit"
         new = str(details.get("after") or "new exit").split(" (")[0]
         return "VPN exit changed", f"VPN exit changed: {old} -> {new} ({generic_cause(details.get('cause'))})"
+    if event == "slow_live":
+        return "Provider slow", f"{details.get('account') or 'A provider'} live streams slow on {details.get('city') or 'this exit'}"
     if event == "blocked_exit":
         accounts = details.get("accounts") or []
         if SLOW_BLOCK_ACCOUNT in accounts:
@@ -1573,6 +1602,7 @@ class Service:
         self.speed_cause = []
         self.slow_now = []
         self.worse_now = []
+        self.slow_live_since, self.slow_live_noted = {}, set()  # account -> first slow time; accounts logged this streak
         self.slow_since = {}  # stream name -> when it first read below the minimum
         self.moved_for = {}  # stream name -> (moved at, its speed before the move)
         self.move_seen = max(self.store.switches(), default=0.0)
@@ -1950,6 +1980,7 @@ class Service:
                 self.block_slow(here, now, f"{', '.join(self.worse_now)} slower than before the move")
         checked = self.exit_check(settings, now)
         urgent += checked
+        urgent += self.slow_live(settings, readings, now)
         lines = self.log_tail.read()
         counts = self.read_rejections(settings, now, lines)
         retries = max(int(settings["reject_retries"]), 1)
@@ -1986,6 +2017,38 @@ class Service:
             self.announce("viewers", "held_back", reason="someone is watching", causes=causes)
         else:
             self.announced = ""
+
+    def slow_live(self, settings, readings, now):
+        """Urgent causes from a provider whose live channels stay slow on this exit. One
+        provider slow while the others keep up is that provider's trouble on this exit: it
+        is recorded in exit health and moves, unless every other exit it tried also failed."""
+        if not settings.get("slow_live_check", True):
+            self.slow_live_since, self.slow_live_noted = {}, set()
+            return []
+        try:
+            wait = max(float(settings.get("slow_live_seconds")), 0.0)
+        except (TypeError, ValueError):
+            wait = float(DEFAULTS["slow_live_seconds"])
+        slow = slow_live_accounts(readings, self.vod_account)
+        self.slow_live_since = {a: self.slow_live_since.get(a, now) for a in slow}
+        self.slow_live_noted &= slow
+        causes = []
+        for account in sorted(slow):
+            if now - self.slow_live_since[account] < wait or now - self.moved_at < SLOT_HOLD_SECONDS:
+                continue
+            here = self.current_exit(now)
+            host = here.get("hostname") or here.get("ip")
+            if not host:
+                continue
+            if account not in self.slow_live_noted:
+                self.slow_live_noted.add(account)
+                self.note_health(settings, account, here, False, now)
+                self.store.log("slow_live", account=account, exit=host, city=here.get("city"),
+                               detail=f"live channels under {SLOW_LIVE_SPEED:.1f}x for {wait:.0f}s")
+            if settings.get("exit_health", True) and not another_exit_may_work(self.store.health(), account, host, now):
+                continue
+            causes.append(f"{account} live slow on {host}")
+        return causes
 
     def someone_watching(self, readings, now):
         """Open streams, or a VOD open moments ago. A VOD connection closes for a seek and
@@ -2282,7 +2345,12 @@ class Service:
                 wall = stamp if stamp and now - stamp <= STALE_CHUNK_SECONDS else now
                 tracker.add(wall, found[1], window)
             speed = tracker.speed(window)
-            readings.append({"kind": "live", "name": f"channel {channel}", "speed": speed})
+            profile = None
+            try:
+                profile = _text(redis.hget(key, "m3u_profile")) or None
+            except Exception:
+                pass
+            readings.append({"kind": "live", "name": f"channel {channel}", "speed": speed, "profile": profile})
         for channel in set(self.live) - seen:
             del self.live[channel]
         return readings
@@ -2635,7 +2703,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.9"
+    version = "1.9.1"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
