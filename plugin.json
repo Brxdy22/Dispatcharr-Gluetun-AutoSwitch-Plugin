@@ -1,6 +1,6 @@
 {
   "name": "Gluetun AutoSwitch",
-  "version": "1.8.5.1",
+  "version": "1.9",
   "manifest_version": 1,
   "capabilities": ["persistent_service", "network_listener", "outbound_network", "proxy_internals"],
   "description": "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, or a scheduled speed test falls below your minimums. Exits a provider refused are kept off for 30 days.",
@@ -197,6 +197,20 @@
       "type": "number",
       "default": 15,
       "help_text": "Only while nobody is watching: m3u-failover asks each account for one byte of a title that played before. Nothing is logged while VOD works. If the exit is refused, it goes on Blocked exits and the exit moves before anyone presses play. Needs Auto switch on and m3u-failover 1.2. 0 turns it off."
+    },
+    {
+      "id": "exit_health",
+      "label": "Remember which exits work for each account",
+      "type": "boolean",
+      "default": true,
+      "help_text": "Records OK or failed per account and exit (exit speed check, VOD refusals, VOD canary) for 7 days and prefers exits with a better record when picking the next one. Shown in Check status."
+    },
+    {
+      "id": "canary_after_move",
+      "label": "Check VOD right after a move",
+      "type": "boolean",
+      "default": true,
+      "help_text": "About 45 seconds after any move, each account's VOD canary is asked through m3u-failover. If one is refused, the next best exit is tried at once, at most twice in 5 minutes because providers hold a slot after a move. A candidate cannot be tested without moving to it, so this checks the new exit, not the one before. Follows Only switch when playback fails."
     },
     {
       "id": "probe_minutes",

@@ -1190,8 +1190,14 @@ class MovedByHand(unittest.TestCase):
         self.s.notice_moves(1e9)
         self.s.act({**DEFAULTS, "auto_switch": True}, ["new exit too slow"], 1e9, self.Stop(), cooldown=False)
         self.assertEqual(len(self.moves), 1)
-    def test_but_not_the_hourly_limit(self):
-        for back in range(5):
+    def test_proven_bad_exit_skips_the_hourly_limit(self):
+        for back in range(4):
+            self.s.store.add_switch(1e9 - 600 - back)
+        self.s.notice_moves(1e9)
+        self.s.act({**DEFAULTS, "auto_switch": True}, ["new exit too slow"], 1e9, self.Stop(), cooldown=False)
+        self.assertEqual(len(self.moves), 1)
+    def test_but_not_the_storm_cap(self):
+        for back in range(P.STORM_CAP):
             self.s.store.add_switch(1e9 - 600 - back)
         self.s.notice_moves(1e9)
         self.s.act({**DEFAULTS, "auto_switch": True}, ["new exit too slow"], 1e9, self.Stop(), cooldown=False)
@@ -1461,6 +1467,40 @@ class Blocks(unittest.TestCase):
         entries = P.add_block({}, HERE, "Provider A", 1000)
         self.assertTrue(P.active_blocks(entries, 1000 + 29 * 86400))
         self.assertFalse(P.active_blocks(entries, 1000 + 30 * 86400))
+    def test_single_provider_login_refusal_is_not_an_exit_signal(self):
+        d = tempfile.TemporaryDirectory()
+        s = P.Service({"data_dir": d.name, "settings": {}})
+        s.accounts, s.accounts_at = [], 1e12
+        s.refused_streak, s.refused_names, s.probed, s.probe_at = 5, ["A"], 2, 1e12
+        self.assertEqual(s.probe_accounts(DEFAULTS, 1000), [])
+        s.canary_failed.add("A")
+        self.assertTrue(s.probe_accounts(DEFAULTS, 1000))
+        s.canary_failed.clear()
+        s.refused_names = ["A", "B"]
+        self.assertTrue(s.probe_accounts(DEFAULTS, 1000))
+        d.cleanup()
+
+    def test_canary_refusal_moves_once_chain_capped(self):
+        d = tempfile.TemporaryDirectory()
+        s = P.Service({"data_dir": d.name, "settings": {}})
+        acc = type("Acc", (), {"name": "A", "server_url": "http://127.0.0.1:8091"})()
+        s.accounts, s.accounts_at = [acc], 1e12
+        saved = P.ask_vod_check, P.exit_info
+        P.ask_vod_check = lambda url, forget=False: {"refused": ["x"]}
+        P.exit_info = lambda timeout=10: {"ip": "1.1.1.1", "hostname": "h1", "city": "Dallas TX"}
+        calls = []
+        s.vod_blocked = lambda req: calls.append(req) or {"moved": True, "ready": True}
+        s.after_reply = lambda a: None
+        try:
+            for i in range(3):
+                s.canary_at = 0
+                s.canary_after_move(DEFAULTS, 100 + i)
+            self.assertEqual(len(calls), P.MAX_CANARY_CHAIN)
+            self.assertFalse(s.store.health()["A|h1"]["ok"])
+        finally:
+            P.ask_vod_check, P.exit_info = saved
+            d.cleanup()
+
     def test_render(self):
         text = P.render_blocks(P.add_block({}, HERE, "Provider A", 1000), 4)
         self.assertIn("198.51.100.7 - us-aaa-wg-001, Ashburn, VA - blocked by Provider A on", text)
@@ -2058,6 +2098,45 @@ class Toasts(unittest.TestCase):
 
     def test_default_on(self):
         self.assertTrue(DEFAULTS["notify_exit_events"])
+
+
+class ExitHealthTests(unittest.TestCase):
+    def test_record_and_expire(self):
+        e = P.record_health({}, "A", "h1", True, 1000)
+        e = P.record_health(e, "A", "h1", False, 2000)
+        self.assertEqual((e["A|h1"]["good"], e["A|h1"]["bad"], e["A|h1"]["ok"]), (1, 1, False))
+        self.assertEqual(P.exit_scores(e, 2100), {"h1": -2})
+        self.assertEqual(P.exit_scores(e, 2000 + 8 * 86400), {})
+        self.assertEqual(P.record_health(e, "B", "h2", True, 2000 + 8 * 86400), {"B|h2": P.record_health({}, "B", "h2", True, 2000 + 8 * 86400)["B|h2"]})
+
+    def test_scores_sum_accounts(self):
+        e = P.record_health({}, "A", "h1", True, 10)
+        e = P.record_health(e, "B", "h1", False, 10)
+        e = P.record_health(e, "A", "h2", True, 10)
+        self.assertEqual(P.exit_scores(e, 20), {"h1": -1, "h2": 1})
+
+    def test_plan_prefers_good_and_avoids_failed(self):
+        rows = [{"hostname": h, "city": "Dallas TX", "country": "USA"} for h in ("a", "b", "c")]
+        pick = lambda scores: P.plan_server(rows, {}, ["usa"], [], choose=lambda pool: pool[0], scores=scores)["hostname"]
+        self.assertEqual(pick({"a": -2}), "b")
+        self.assertEqual(pick({"a": -2, "b": 1}), "b")
+        self.assertEqual(pick({"a": -2, "b": -2, "c": -2}), "a")
+
+    def test_failed_city_tried_last(self):
+        rows = [{"hostname": "a", "city": "Dallas TX", "country": "USA"}, {"hostname": "b", "city": "Miami FL", "country": "USA"}]
+        got = P.plan_server(rows, {}, ["usa"], ["dallas tx", "miami fl"], choose=lambda p: p[0], scores={"a": -2})
+        self.assertEqual(got["hostname"], "b")
+
+    def test_render(self):
+        e = P.record_health({}, "A", "h1", False, 0, city="Dallas TX")
+        self.assertIn("FAILED", P.render_health(e, 3600)[0])
+
+    def test_storm_cap_helper(self):
+        now = 1e6
+        many = [now - 100 - i for i in range(5)]
+        self.assertTrue(P.held_back(many, now, 0, 3))
+        self.assertEqual(P.held_back(many, now, 0, 3, proven=True), "")
+        self.assertTrue(P.held_back(many + [now - 200], now, 0, 3, proven=True))
 
 
 if __name__ == "__main__":

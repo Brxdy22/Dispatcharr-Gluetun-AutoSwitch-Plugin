@@ -4,7 +4,7 @@
 
 A plugin for [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr).
 
-Moves [Gluetun](https://github.com/qdm12/gluetun) to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch.
+Moves [Gluetun](https://github.com/qdm12/gluetun) to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. It remembers which exits worked for each account and checks VOD again right after a move.
 
 Tested on Dispatcharr 0.33.0 and 0.34.1.
 
@@ -16,7 +16,7 @@ See [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover
 
 Copy this repository's files into `/data/plugins/gluetun_autoswitch` in your Dispatcharr data folder, then enable **Gluetun AutoSwitch** on the Plugins page.
 
-Or download `gluetun_autoswitch-1.8.5.1.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
+Or download `gluetun_autoswitch-1.9.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
 
 ## Use
 
@@ -45,6 +45,11 @@ Put the same key in **Gluetun API key** in the plugin settings.
 Keep this key private: `GET /v1/vpn/settings` returns your VPN private key. For the same reason, don't allow these routes with `auth = "none"` or a default role of `none` unless only trusted containers can reach Gluetun's control server.
 
 ## Notes
+
+- **Remember which exits work for each account** (`exit_health`, on by default): records OK or failed per account and exit for 7 days, in a `health.json` file the plugin creates in its data folder, and prefers exits with a better record when picking the next one. Shown in **Check status**.
+- **Check VOD right after a move** (`canary_after_move`, on by default): about 45 seconds after a move, each account's VOD canary is asked through M3U Failover. If one is refused, the next best exit is tried at once, at most twice in 5 minutes, because providers hold a slot after a move.
+- A failed exit check or canary skips the hourly switch limit, but never a hard cap of 6 switches an hour.
+- One provider refusing logins while the others log in is treated as that provider's problem, not the exit's, unless its VOD canary also failed. Repeated refusals are logged once per change, not every round.
 
 - Exit checks and the relay list use Mullvad's public endpoints, so it is built for Mullvad.
 - VOD rejection detection reads the attempts logged by [Failover Manager](https://github.com/Brxdy22/Dispatcharr-Failover-Manager-Plugin).
