@@ -56,6 +56,7 @@ REJECT_CODE_OPTIONS = [401, 403, 451, 502, 504, *range(520, 528), 530]
 
 DEFAULTS = {
     "auto_switch": False,
+    "notify_exit_events": True,
     "playback_only": True,
     "fail_seconds": 30,
     "exits": [
@@ -1232,8 +1233,73 @@ def publish_blocked(hosts, text):
         close_old_connections()
 
 
+def generic_cause(cause):
+    """A short, plain reason for a toast: no addresses, accounts or provider names."""
+    text = " ".join(cause) if isinstance(cause, (list, tuple)) else str(cause or "")
+    low = text.lower()
+    if "manual" in low:
+        return "manual"
+    if "vod" in low:
+        return "VOD refused"
+    if "slow" in low or "speed" in low or "0.6x" in low:
+        return "slow"
+    if "tunnel" in low:
+        return "tunnel down"
+    if "same address" in low:
+        return "same address"
+    if "login" in low or "rejected" in low or "refused" in low:
+        return "provider refused"
+    if "block" in low or "rule" in low or "allowed" in low:
+        return "exit rules"
+    return "playback failing"
+
+
+def exit_toast(event, details):
+    """(title, message) for the web UI, or None when the event has no toast."""
+    if event == "switched":
+        left = details.get("left") or {}
+        before = details.get("before") or {}
+        old = left.get("city") or next(iter(before.get("cities") or []), None) or "previous exit"
+        new = str(details.get("after") or "new exit").split(" (")[0]
+        return "VPN exit changed", f"VPN exit changed: {old} -> {new} ({generic_cause(details.get('cause'))})"
+    if event == "blocked_exit":
+        accounts = details.get("accounts") or []
+        if SLOW_BLOCK_ACCOUNT in accounts:
+            why = "slow"
+        elif accounts == ["you"]:
+            why = "blocked by you"
+        else:
+            why = "VOD refused"
+        return "VPN exit blocked", f"VPN exit blocked: {details.get('city') or 'an exit'} ({why})"
+    return None
+
+
+def send_exit_toast(title, message):
+    """A Dispatcharr system_notification over the websocket: shows a toast for admins."""
+    from core.utils import send_websocket_update
+    now = time.time()
+    send_websocket_update("updates", "update", {
+        "type": "system_notification",
+        "notification": {
+            "id": -int(now * 1000) % 2000000000 - 1,
+            "notification_key": f"gluetun_autoswitch_{int(now * 1000)}",
+            "notification_type": "info",
+            "priority": "high",
+            "title": title,
+            "message": message,
+            "action_data": None,
+            "is_active": True,
+            "admin_only": True,
+            "source": PLUGIN_KEY,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
+        },
+    })
+
+
 class Store:
     """The journal and switch times, shared by the service and the action buttons."""
+
+    notify = True
 
     def __init__(self, data_dir):
         self.journal_path = os.path.join(data_dir, "journal.jsonl")
@@ -1320,6 +1386,13 @@ class Store:
         with open(temporary, "w", encoding="utf-8") as handle:
             handle.writelines(lines)
         os.replace(temporary, self.journal_path)
+        if self.notify:
+            try:
+                toast = exit_toast(event, details)
+                if toast:
+                    send_exit_toast(*toast)
+            except Exception as error:  # a toast must never break switching
+                logger.warning("Gluetun AutoSwitch: toast failed: %s", error)
 
     def recent(self, count=10):
         try:
@@ -1332,6 +1405,10 @@ class Store:
 def switch_exit(settings, store, cause, left=None):
     """Move to the next allowed exit. Returns the city, or None if nothing moved."""
     gluetun = Gluetun(settings["gluetun_url"], settings.get("gluetun_api_key"))
+    try:
+        store.notify = bool(settings.get("notify_exit_events", True))
+    except Exception:
+        pass
     countries, cities, hostnames = gluetun.selection()
     servers = read_server_rows()
     allowed_countries, allowed_cities, blocked_countries, blocked_cities = exit_rules(settings, servers)
@@ -1442,7 +1519,9 @@ class Service:
     def settings(self):
         getter = self.context.get("get_settings")
         stored = getter() if callable(getter) else self.context.get("settings")
-        return {**DEFAULTS, **(stored or {})}
+        merged = {**DEFAULTS, **(stored or {})}
+        self.store.notify = bool(merged.get("notify_exit_events", True))
+        return merged
 
     def run(self, stop_event):
         self.stop_event = stop_event
@@ -1502,7 +1581,8 @@ class Service:
             if removed:
                 self.store.log("unblocked", exits=removed, detail="removed by the user")
             if added:
-                self.store.log("blocked_exit", exits=added, accounts=["you"])
+                self.store.log("blocked_exit", exits=added, accounts=["you"],
+                               city=(kept.get(added[0]) or {}).get("city"))
             if version != stored:
                 self.store.set_blocked(kept, version)
         hosts, text = sorted(kept), render_blocks(kept, version)
@@ -1565,7 +1645,7 @@ class Service:
                 entries, version = self.store.blocked()
                 self.store.set_blocked(add_block(active_blocks(entries, now), here, account, now), version + 1)
             self.store.log("blocked_exit", exits=[here.get("hostname") or here["ip"]], ip=here["ip"],
-                           accounts=[account], title=title)
+                           accounts=[account], title=title, city=here.get("city"))
             if not switch_exit(settings, self.store, cause=[cause], left=here):
                 return {"moved": False, "detail": "no other exit to move to"}
             self.after_move(now)
@@ -1699,7 +1779,8 @@ class Service:
                 version + 1,
             )
         self.store.log("blocked_exit", exits=[here.get("hostname") or here.get("ip")], ip=here.get("ip"),
-                       accounts=[SLOW_BLOCK_ACCOUNT], hours=SLOW_BLOCK_HOURS, detail=why)
+                       accounts=[SLOW_BLOCK_ACCOUNT], hours=SLOW_BLOCK_HOURS, detail=why,
+                       city=here.get("city"))
 
     def tick(self, stop_event):
         from core.utils import RedisClient
@@ -2366,7 +2447,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.8.4.6"
+    version = "1.8.5"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property

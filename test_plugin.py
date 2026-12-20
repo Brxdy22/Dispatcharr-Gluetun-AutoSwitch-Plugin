@@ -2021,5 +2021,44 @@ class ProbeSkip(unittest.TestCase):
         self.assertEqual([a.name for a in got], ["Alpha"])
 
 
+class Toasts(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.store = P.Store(self.dir.name)
+        self.sent = []
+        self._orig = P.send_exit_toast
+        P.send_exit_toast = lambda title, message: self.sent.append((title, message))
+        self.addCleanup(setattr, P, "send_exit_toast", self._orig)
+
+    def test_switched_notifies_without_private_text(self):
+        self.store.log("switched", cause=["acct1 refused VOD on 1.2.3.4 (x)"], left={"city": "Ashburn VA", "ip": "1.2.3.4"},
+                       after="Dallas TX (us-dal-wg-1)")
+        self.assertEqual(self.sent, [("VPN exit changed", "VPN exit changed: Ashburn VA -> Dallas TX (VOD refused)")])
+
+    def test_blocked_notifies(self):
+        self.store.log("blocked_exit", exits=["h"], accounts=["slow speed"], city="Miami FL")
+        self.assertEqual(self.sent[0][1], "VPN exit blocked: Miami FL (slow)")
+
+    def test_other_events_silent(self):
+        self.store.log("speed_test", download=5)
+        self.assertEqual(self.sent, [])
+
+    def test_setting_off_silent(self):
+        self.store.notify = False
+        self.store.log("switched", cause="manual", after="Dallas TX (h)")
+        self.assertEqual(self.sent, [])
+
+    def test_send_failure_swallowed(self):
+        def boom(*a):
+            raise RuntimeError("down")
+        P.send_exit_toast = boom
+        self.store.log("switched", cause="manual", after="Dallas TX (h)")
+        self.assertIn("switched", self.store.recent(1)[0])
+
+    def test_default_on(self):
+        self.assertTrue(DEFAULTS["notify_exit_events"])
+
+
 if __name__ == "__main__":
     unittest.main()

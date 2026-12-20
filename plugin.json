@@ -1,9 +1,9 @@
 {
   "name": "Gluetun AutoSwitch",
-  "version": "1.8.4.6",
+  "version": "1.8.5",
   "manifest_version": 1,
   "capabilities": ["persistent_service", "network_listener", "outbound_network", "proxy_internals"],
-  "description": "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days.",
+  "description": "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, or a scheduled speed test falls below your minimums. Exits a provider refused are kept off for 30 days.",
   "author": "Brxdy22",
   "license": "MIT",
   "repo_url": "https://github.com/Brxdy22/Dispatcharr-Gluetun-AutoSwitch-Plugin",
@@ -14,6 +14,13 @@
       "type": "boolean",
       "default": false,
       "help_text": "Off = observe only: problems are logged as 'would switch'. On = really moves the VPN exit. A switch interrupts every stream on the tunnel for about 10 to 20 seconds."
+    },
+    {
+      "id": "notify_exit_events",
+      "label": "Pop-up when the exit changes",
+      "type": "boolean",
+      "default": true,
+      "help_text": "On = a pop-up shows in the web UI when the VPN exit changes or an exit gets blocked. Off = no pop-ups."
     },
     {
       "id": "playback_only",
