@@ -1128,7 +1128,7 @@ class ExitCheck(unittest.TestCase):
         self.assertEqual((self.s.speed_cause, self.s.speed_streak), ([], 0))
     def test_waits_for_the_tunnel(self):
         self.moved(1000)
-        self.assertEqual(self.s.exit_check(self.settings, 1010), [])
+        self.assertEqual(self.s.exit_check(self.settings, 1005), [])
         self.assertIsNotNone(self.s.check_at)
     def test_slow_exit_is_a_cause_and_blocked_for_hours(self):
         self.speeds = [20.0, 25.0]
@@ -1485,7 +1485,8 @@ class Blocks(unittest.TestCase):
         s = P.Service({"data_dir": d.name, "settings": {}})
         acc = type("Acc", (), {"name": "A", "server_url": "http://127.0.0.1:8091"})()
         s.accounts, s.accounts_at = [acc], 1e12
-        saved = P.ask_vod_check, P.exit_info
+        saved = P.ask_vod_check, P.exit_info, P.read_proxy_status
+        P.read_proxy_status = lambda url: None
         P.ask_vod_check = lambda url, forget=False: {"refused": ["x"]}
         P.exit_info = lambda timeout=10: {"ip": "1.1.1.1", "hostname": "h1", "city": "Dallas TX"}
         calls = []
@@ -1498,7 +1499,7 @@ class Blocks(unittest.TestCase):
             self.assertEqual(len(calls), P.MAX_CANARY_CHAIN)
             self.assertFalse(s.store.health()["A|h1"]["ok"])
         finally:
-            P.ask_vod_check, P.exit_info = saved
+            P.ask_vod_check, P.exit_info, P.read_proxy_status = saved
             d.cleanup()
 
     def test_render(self):
@@ -1674,14 +1675,15 @@ class VodCheck(unittest.TestCase):
                            P.Account("Remote", "http://example.invalid", "u", "p", "")]
         self.s.accounts_at = 1e12
         self.s.vod_check_at = 0
-        self.saved = P.ask_vod_check
+        self.saved = P.ask_vod_check, P.read_proxy_status
+        P.read_proxy_status = lambda url: None
         self.asked, self.answers = [], []
         P.ask_vod_check = lambda url, forget=False: self.asked.append((url, forget)) or self.answers.pop(0)
         self.blocked = []
         self.s.vod_blocked = lambda request: self.blocked.append(request) or {"moved": True, "ready": True}
         self.s.after_reply = lambda answer: None
     def tearDown(self):
-        P.ask_vod_check = self.saved
+        P.ask_vod_check, P.read_proxy_status = self.saved
         self.dir.cleanup()
     def test_healthy_check_is_silent(self):
         self.answers = [{"checked": True, "refused": False}]
@@ -2170,6 +2172,86 @@ class SlowLive(unittest.TestCase):
     def test_defaults(self):
         self.assertTrue(P.DEFAULTS["slow_live_check"])
         self.assertEqual(P.DEFAULTS["slow_live_seconds"], 90)
+
+
+class AfterMoveCanary(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.s = P.Service({"data_dir": self.dir.name, "settings": {}})
+        self.s.accounts = [P.Account("A", "http://127.0.0.1:8091", "u", "p", "")]
+        self.s.accounts_at = 1e12
+        self.saved = P.ask_vod_check, P.read_proxy_status, P.exit_info
+        self.answer, self.status, self.asked, self.moves = {"checked": True, "refused": False}, {}, 0, []
+        def ask(url, forget=False):
+            self.asked += 1
+            return self.answer
+        P.ask_vod_check = ask
+        P.read_proxy_status = lambda url: self.status
+        P.exit_info = lambda timeout=10: {"ip": "1.1.1.1", "hostname": "h1", "city": "Dallas TX"}
+        self.s.vod_blocked = lambda r: self.moves.append(r) or {"moved": True, "ready": True}
+        self.s.after_reply = lambda a: None
+    def tearDown(self):
+        P.ask_vod_check, P.read_proxy_status, P.exit_info = self.saved
+        self.dir.cleanup()
+    def look(self, at):
+        self.s.canary_after_move(DEFAULTS, at)
+    def start(self):
+        self.s.store.add_switch(1000)
+        self.s.notice_moves(1000)
+        self.look(1000 + P.CANARY_AFTER_MOVE_SECONDS)
+    pause = {"paused_seconds": 60, "pause_reason": "t2 HTTP 403 from x (1.2.3.4)"}
+    def test_403_pause_overrides_not_refused_and_moves(self):
+        self.status = self.pause
+        self.start()
+        self.assertFalse(self.s.store.health()["A|h1"]["ok"])
+        self.assertEqual((self.moves[0]["background"], self.moves[0]["canary"]), (False, True))
+    def test_pause_from_the_old_exit_is_ignored(self):
+        self.s.store.set_paused_before({"http://127.0.0.1:8091": self.pause["pause_reason"]})
+        self.status = self.pause
+        self.start()
+        self.assertEqual(self.moves, [])
+    def test_late_pause_is_caught_on_the_second_look_without_asking_again(self):
+        self.start()
+        self.status = self.pause
+        self.look(1050)
+        self.assertEqual((self.asked, len(self.moves)), (1, 1))
+    def test_no_verdict_is_retried_once_and_not_recorded(self):
+        self.answer = {"checked": False, "detail": "streaming now"}
+        self.start()
+        self.assertEqual(self.s.store.health(), {})
+        self.look(1050)
+        self.look(1100)
+        self.assertEqual((self.asked, self.s.canary_at), (2, None))
+    def test_soft_pause_is_not_a_refusal(self):
+        self.status = {"paused_seconds": 30, "pause_reason": "t HTTP 520 from x (soft)"}
+        self.start()
+        self.assertEqual(self.moves, [])
+    def test_exit_check_retries_once_without_a_tunnel(self):
+        self.s.current_exit = lambda now, max_age=0: {}
+        self.s.store.add_switch(1000)
+        self.s.notice_moves(1000)
+        self.s.exit_check(DEFAULTS, 1010)
+        self.assertEqual(self.s.check_at, 1010 + P.EXIT_CHECK_RETRY_SECONDS)
+        self.s.exit_check(DEFAULTS, 1025)
+        self.assertIsNone(self.s.check_at)
+
+
+class ProvenExits(unittest.TestCase):
+    def health(self, *rows):
+        e = {}
+        for account, host, ok in rows:
+            e = P.record_health(e, account, host, ok, 10)
+        return e
+    def test_needs_every_provider_and_no_failed_check(self):
+        e = self.health(("A", "p", True), ("B", "p", True), ("A", "half", True),
+                        ("A", "bad", True), ("B", "bad", True), ("exit check", "bad", False))
+        self.assertEqual(P.proven_exits(e, 20), {"p"})
+    def test_proven_beats_an_unknown_city_but_not_an_unpicked_one(self):
+        rows = [{"hostname": h, "city": c, "country": "USA"} for h, c in (("a", "Dallas TX"), ("b", "Miami FL"))]
+        pick = lambda cities: P.plan_server(rows, {}, ["usa"], cities, choose=lambda p: p[0], proven={"b"})["hostname"]
+        self.assertEqual(pick(["dallas tx", "miami fl"]), "b")
+        self.assertEqual(pick([]), "b")
+        self.assertEqual(pick(["dallas tx"]), "a")
 
 
 if __name__ == "__main__":

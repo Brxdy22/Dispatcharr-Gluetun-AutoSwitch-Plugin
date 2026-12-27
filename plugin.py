@@ -145,7 +145,8 @@ CLOSE_SETTLE_SECONDS = 0.5  # lets the close reach the provider before the tunne
 FEED_MEMORY_SECONDS = 1800  # a stream gets one exit change per this long
 WORSE_SHARE = 0.5  # unless it runs under half its speed from before the move: then the new exit is to blame
 WORSE_AFTER_SECONDS = 60  # a stream gets this long on the new exit before that comparison counts
-EXIT_CHECK_SECONDS = 25  # after any move, the new exit gets a quick test once the tunnel is back
+EXIT_CHECK_SECONDS = 10  # after any move, the new exit gets a quick test once the tunnel is back
+EXIT_CHECK_RETRY_SECONDS = 15  # one more try when the tunnel was not back yet
 EXIT_CHECK_DOWN_SECONDS = 5  # short, because it runs while people may be watching
 SEVERE_SHARE = 0.25  # a scheduled test under this share of the usual fails at once
 SLOW_BLOCK_HOURS = 6  # an exit proven slow is skipped this long, not 30 days: slowness passes
@@ -196,7 +197,8 @@ RECENT_MOVE_SECONDS = 30  # a request this soon after a move rides on it instead
 HEALTH_DAYS = 7  # an exit's record per account is forgotten after this long
 SLOW_LIVE_SPEED = 0.5  # delivered media seconds per wall second: under half of the expected rate
 STORM_CAP = 6  # urgent proofs (failed exit check, canary) skip the hourly limit, but never this one
-CANARY_AFTER_MOVE_SECONDS = 45  # the new exit's VOD canary runs this long after a move
+CANARY_AFTER_MOVE_SECONDS = 10  # the new exit's VOD canary runs this long after a move
+CANARY_RECHECK_SECONDS = 35  # second look: a later 403 pause, or an account that gave no verdict
 SLOT_HOLD_SECONDS = 300  # a provider may hold a slot this long after a move: don't chain moves inside it
 MAX_CANARY_CHAIN = 2  # canary-driven moves within one slot-hold window
 LOG_EVERY = 50  # a long streak is logged on change, then once per this many rounds
@@ -627,6 +629,18 @@ def record_health(entries, account, host, ok, now, city=None, days=HEALTH_DAYS):
     return entries
 
 
+def proven_exits(entries, now, days=HEALTH_DAYS):
+    """Hosts where every provider on record passed its latest check, and no check failed."""
+    hosts, providers = {}, set()
+    for entry in (entries or {}).values():
+        if now - float(entry.get("at") or 0) >= days * 86400 or not entry.get("host"):
+            continue
+        hosts.setdefault(entry["host"], {})[entry.get("account")] = bool(entry.get("ok"))
+        if entry.get("account") != "exit check":
+            providers.add(entry.get("account"))
+    return {h for h, seen in hosts.items() if providers and providers <= seen.keys() and all(seen.values())}
+
+
 def exit_scores(entries, now, days=HEALTH_DAYS):
     """host -> score from the latest result of each account there: +1 worked, -2 failed."""
     scores = {}
@@ -903,6 +917,15 @@ def ask_vod_check(server_url, forget=False):
         return {}
 
 
+def refusal_pause(server_url):
+    """m3u-failover's reason while it pauses an account over an HTTP 403, else ''. Real
+    requests can trip it while /__vod_check does not report a refusal, and M3U Failover
+    before 1.5.1 never counts a 403 there."""
+    status = read_proxy_status(server_url) or {}
+    reason = str(status.get("pause_reason") or "")
+    return reason if status.get("paused_seconds") and "HTTP 403 from" in reason else ""
+
+
 def drop_live(accounts):
     """Live connections through m3u-failover, closed after an exit change. They died with the
     old exit, and Dispatcharr would otherwise wait out its read timeout before reconnecting."""
@@ -937,7 +960,13 @@ def close_streams(accounts):
 def close_before_move(store):
     """Never stands in the way of the move itself."""
     try:
-        closed = close_streams(load_accounts())
+        accounts = load_accounts()
+        # A 403 pause that began on the old exit says nothing about the next one.
+        store.set_paused_before({
+            a.server_url: refusal_pause(a.server_url) for a in accounts
+            if urllib.parse.urlsplit(a.server_url).hostname in LOCAL_HOSTS
+        })
+        closed = close_streams(accounts)
     except Exception as error:
         logger.warning("Gluetun AutoSwitch: closing streams before the move failed: %s", error)
         return
@@ -1178,7 +1207,7 @@ def locate(hostname, servers):
 
 
 def plan_server(servers, here, countries, cities, blocked_countries=(), blocked_cities=(),
-                blocked_hosts=(), choose=None, scores=None):
+                blocked_hosts=(), choose=None, scores=None, proven=()):
     """A server row to move to, or None when every allowed server is excluded.
 
     Gluetun can't exclude a server, so with blocked exits the plugin names one itself.
@@ -1197,6 +1226,8 @@ def plan_server(servers, here, countries, cities, blocked_countries=(), blocked_
         key, order = "city", rotate(cities, str(here.get("city") or "").lower())
     else:
         key, order = "country", rotate(countries, str(here.get("country") or "").lower())
+    # An exit every provider passed beats an unknown one, within the places picked.
+    usable = [s for s in usable if s["hostname"] in proven and s[key].lower() in order] or usable
     fallback = None
     for value in order:
         pool = sorted(s["hostname"] for s in usable if s[key].lower() == value)
@@ -1399,6 +1430,7 @@ class Store:
         self.blocked_path = os.path.join(data_dir, "blocked.json")
         self.blocked_lock = threading.Lock()
         self.health_path = os.path.join(data_dir, "health.json")
+        self.paused_path = os.path.join(data_dir, "paused.json")
         self.health_lock = threading.Lock()
 
     def health(self):
@@ -1407,6 +1439,12 @@ class Store:
     def note_health(self, account, host, ok, now, city=None):
         with self.health_lock:
             self._write_json(self.health_path, {"entries": record_health(self.health(), account, host, ok, now, city)})
+
+    def paused_before(self):
+        return dict(self._read_json(self.paused_path).get("entries") or {})
+
+    def set_paused_before(self, entries):
+        self._write_json(self.paused_path, {"entries": entries})
 
     def blocked(self):
         """(entries, version) of the blocked exits, expired ones included."""
@@ -1511,12 +1549,13 @@ def switch_exit(settings, store, cause, left=None):
     servers = read_server_rows()
     allowed_countries, allowed_cities, blocked_countries, blocked_cities = exit_rules(settings, servers)
     blocked_hosts = set(active_blocks(store.blocked()[0], time.time()))
-    scores = {}
+    scores, proven = {}, set()
     if settings.get("exit_health", True):
         try:
-            scores = exit_scores(store.health(), time.time())
+            health = store.health()
+            scores, proven = exit_scores(health, time.time()), proven_exits(health, time.time())
         except Exception:
-            scores = {}
+            scores, proven = {}, set()
     if blocked_hosts or hostnames or (scores and servers):
         # Only a named server can avoid a blocked one. Once Gluetun holds a name, later
         # moves name one too, so the old name can't linger beside a city or country.
@@ -1528,7 +1567,7 @@ def switch_exit(settings, store, cause, left=None):
         )
         server = plan_server(
             servers, here, allowed_countries, allowed_cities,
-            blocked_countries, blocked_cities, blocked_hosts, scores=scores,
+            blocked_countries, blocked_cities, blocked_hosts, scores=scores, proven=proven,
         )
         if server is None:
             store.log("no_exit", detail="every allowed server is blocked or excluded",
@@ -1621,6 +1660,8 @@ class Service:
         self.vod_check_at = time.time() + VOD_CHECK_FIRST_SECONDS
         self.vod_check_last = {}
         self.canary_at = None
+        self.canary_pending = None  # None: first look; a set: the second, with accounts still unjudged
+        self.check_retried = False
         self.canary_chain, self.canary_chain_at = 0, 0.0
         self.canary_failed = set()  # accounts whose VOD canary or refusal failed on this exit
         self.refused_names, self.probed = [], 0
@@ -1747,7 +1788,8 @@ class Service:
             return {"moved": False, "detail": "another switch is still running"}
         try:
             now = time.time()
-            if now - self.moved_at < RECENT_MOVE_SECONDS:
+            # The canary judges the exit just moved to, so a recent move is no answer for it.
+            if now - self.moved_at < RECENT_MOVE_SECONDS and not request.get("canary"):
                 return {"moved": True, "ready": True, "detail": "the exit moved moments ago"}
             here = self.current_exit(now)
             if not here.get("ip"):
@@ -1798,7 +1840,8 @@ class Service:
             if parts.hostname not in LOCAL_HOSTS:
                 continue
             answer = ask_vod_check(account.server_url)
-            if answer and not answer.get("refused"):
+            if (answer and answer.get("checked") is not False and not answer.get("refused")
+                    and not refusal_pause(account.server_url)):
                 self.note_health(settings, account.name, self.current_exit(now), True, now)
             if not answer.get("refused"):
                 continue
@@ -1819,44 +1862,60 @@ class Service:
         """Shortly after any move, ask each active account's VOD canary through its
         m3u-failover port. One tunnel can't test a candidate without moving to it, so a bad
         pick is caught here, right after arriving, and the next best exit (ranked by the
-        health record) is tried at once. Chained moves are limited inside a provider's slot
-        hold window, because every move restarts that hold."""
+        health record) is tried at once. A second look catches a 403 pause that started
+        later and asks again for accounts that gave no verdict. Chained moves are limited
+        inside a provider's slot hold window, because every move restarts that hold."""
         if self.canary_at is None or now < self.canary_at:
             return
         self.canary_at = None
+        pending, self.canary_pending = self.canary_pending, None
         if not settings.get("canary_after_move", True):
             return
         here = self.current_exit(now, max_age=0)
         if not here.get("ip"):
+            if pending is None:  # the tunnel is not back: every account is still unjudged
+                self.canary_pending = {a.name for a in self.current_accounts(now)}
+                self.canary_at = now + CANARY_RECHECK_SECONDS
             return
         if now - self.canary_chain_at > SLOT_HOLD_SECONDS:
             self.canary_chain = 0
+        paused_before = self.store.paused_before()
+        unjudged = set()
         for account in self.current_accounts(now):
             parts = urllib.parse.urlsplit(account.server_url)
             if parts.hostname not in LOCAL_HOSTS:
                 continue
-            answer = ask_vod_check(account.server_url)
-            if not answer:
-                continue  # no verdict
-            if not answer.get("refused"):
-                self.note_health(settings, account.name, here, True, now)
+            answer = ask_vod_check(account.server_url) if pending is None or account.name in pending else {}
+            pause = refusal_pause(account.server_url)
+            if pause == paused_before.get(account.server_url):
+                pause = ""
+            if not pause and not answer.get("refused"):
+                if answer and answer.get("checked") is not False:
+                    self.note_health(settings, account.name, here, True, now)
+                elif pending is None:
+                    unjudged.add(account.name)
                 continue
             self.note_health(settings, account.name, here, False, now)
             self.canary_failed.add(account.name)
             self.store.log("canary_after_move", account=account.name, exit=here.get("hostname"),
-                           city=here.get("city"), chained=self.canary_chain)
+                           city=here.get("city"), chained=self.canary_chain,
+                           **({"pause": pause} if pause else {}))
             if self.canary_chain >= MAX_CANARY_CHAIN:
                 self.store.log("held_back", reason="slot hold: too many canary moves in a row",
                                causes=[f"{account.name} canary failed on {here.get('hostname')}"])
                 return
+            # A pause means real requests were refused, so it is not a background finding.
             moved = self.vod_blocked({"port": parts.port, "title": "canary after move", "budget": 20,
-                                      "background": True, "canary": True})
+                                      "background": not pause, "canary": True})
             self.after_reply(moved)
             if moved.get("moved"):
                 if self.canary_chain == 0:
                     self.canary_chain_at = now
                 self.canary_chain += 1
             return
+        if pending is None:
+            self.canary_pending = unjudged
+            self.canary_at = now + CANARY_RECHECK_SECONDS
 
     def after_reply(self, answer):
         """Work that must not keep the player waiting: closing the live streams that died
@@ -1910,6 +1969,7 @@ class Service:
         self.speed_streak, self.speed_cause = 0, []
         self.check_at = latest + EXIT_CHECK_SECONDS
         self.canary_at = latest + CANARY_AFTER_MOVE_SECONDS
+        self.canary_pending, self.check_retried = None, False
 
     def exit_check(self, settings, now):
         """Urgent causes from the quick test of a new exit. It runs even while people watch,
@@ -1923,6 +1983,8 @@ class Service:
             return []
         here = self.current_exit(now, max_age=0)
         if not here.get("ip"):
+            if not self.check_retried:
+                self.check_at, self.check_retried = now + EXIT_CHECK_RETRY_SECONDS, True
             return []
         usual = usual_download(self.store.entries())
         speeds, problem = [], ""
@@ -2703,7 +2765,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.9.1"
+    version = "1.9.2"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
