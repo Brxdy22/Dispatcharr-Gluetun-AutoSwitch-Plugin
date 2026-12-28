@@ -4,6 +4,7 @@ import unittest
 import json
 import os
 import tempfile
+import time
 import threading
 from plugin import (BACKLOG_BYTES, DEFAULTS, LiveTracker, LogTail, RejectionTracker, VodTracker,
                     backlog_from_proc, held_back, last_pcr, next_exit, parse_codes, parse_exits,
@@ -1634,6 +1635,13 @@ class VodBlocked(unittest.TestCase):
         self.ask()
         self.assertEqual(self.ask()["detail"], "the exit moved moments ago")
         self.assertEqual(len(self.moves), 1)
+    def test_background_refusal_is_listed_for_zapp(self):
+        self.settings = {"auto_switch": True, "playback_only": True}
+        self.assertEqual(self.s.refused_accounts(), [])
+        self.assertFalse(self.ask(background=True)["moved"])
+        self.assertEqual(self.s.refused_accounts(), ["Provider A"])
+        self.assertEqual(self.moves, [])
+
     def test_observe_only(self):
         self.settings = {"auto_switch": False}
         self.assertFalse(self.ask()["moved"])
@@ -2252,6 +2260,122 @@ class ProvenExits(unittest.TestCase):
         self.assertEqual(pick(["dallas tx", "miami fl"]), "b")
         self.assertEqual(pick([]), "b")
         self.assertEqual(pick(["dallas tx"]), "a")
+
+
+class VodSlow(unittest.TestCase):
+    ACC = [P.Account("Prov", "http://provider.example:80", "u", "p", "ua")]
+    REQ = {"account": "Prov", "title": "movie", "vod": "7", "sources": 1}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.s = P.Service({"data_dir": self.dir.name, "settings": {"auto_switch": True}})
+        self.s.accounts, self.s.accounts_at = self.ACC, 1e12
+        self.s.current_exit = lambda *a, **k: {"ip": "1.1.1.1", "hostname": "here", "city": "A"}
+        self.moves = []
+        self.real = P.switch_exit, P.measure_download, P.provider_pings
+        P.switch_exit = lambda settings, store, **k: self.moves.append(k) or store.add_switch(time.time()) or "B"
+        P.measure_download = lambda *a: 50.0
+        P.provider_pings = lambda accounts: ({"Prov": 20.0}, {})
+
+    def tearDown(self):
+        P.switch_exit, P.measure_download, P.provider_pings = self.real
+        self.dir.cleanup()
+
+    def journal(self):
+        return "\n".join(self.s.store.recent(50))
+
+    def age(self, seconds):
+        self.s.store.set_vod_move({**self.s.store.vod_move(), "at": time.time() - seconds})
+
+    def test_moves_once_for_the_account(self):
+        self.assertTrue(self.s.vod_slow(self.REQ)["moved"])
+        self.assertEqual(self.moves[0]["account"], "Prov")
+        self.assertIn("vod_slow_check", self.journal())
+        self.assertFalse(self.s.vod_slow(self.REQ)["moved"])  # inside the grace
+        self.assertNotIn("vod_gave_up", self.journal())
+        self.age(600)
+        self.s.vod_slow(self.REQ)
+        self.s.vod_slow(self.REQ)
+        self.assertEqual(self.journal().count("vod_gave_up"), 1)
+        self.assertEqual(len(self.moves), 1)
+
+    def test_skips(self):
+        for extra in ({"sources": 2}, {"sources": None}, {"account": "nobody"}, {"refused": 458}):
+            self.assertFalse(self.s.vod_slow({**self.REQ, **extra})["moved"], extra)
+        self.s.refused_at["Prov"] = time.time()
+        self.assertEqual(self.s.vod_slow(self.REQ)["detail"], "the account refused recently")
+        self.s.refused_at.clear()
+        self.s.store.add_switch(time.time() - 1800)
+        self.assertEqual(self.s.vod_slow(self.REQ)["detail"], "an exit moved in the last hour")
+        self.assertEqual(self.moves, [])
+
+    def test_other_accounts_that_cannot_serve_are_discounted(self):
+        self.s.accounts = self.ACC + [P.Account(n, "http://o.example:80", "u", "p", "ua") for n in ("B", "C")]
+        req = {**self.REQ, "sources": 3, "others": ["B", "C"]}
+        self.assertEqual(self.s.vod_slow(req)["detail"], "another source has this title")
+        self.s.refused_at["B"] = time.time()
+        self.assertEqual(self.s.vod_slow(req)["detail"], "another source has this title")  # C still can
+        now = time.time()
+        self.s.store.set_blocked(P.add_block({}, {"ip": "1.1.1.1", "hostname": "here"}, "C", now), 1)
+        self.assertTrue(self.s.vod_slow(req)["moved"])  # B refused, C blocked this exit
+
+    def test_others_unknown_name_counts_and_empty_moves(self):
+        self.assertEqual(self.s.vod_slow({**self.REQ, "sources": 2, "others": ["who"]})["detail"],
+                         "another source has this title")
+        self.assertTrue(self.s.vod_slow({**self.REQ, "others": []})["moved"])
+
+    def test_connection_limit_never_moves_but_is_not_usable(self):
+        self.s.accounts = self.ACC + [P.Account("B", "http://o.example:80", "u", "p", "ua")]
+        lines = [f"[VOD-Failover] Marked profile on account B as bad for 60s (x): Streaming error: {c} e"
+                 for c in (458, 460) * 10]
+        settings = {**DEFAULTS, "reject_codes": ["403", "458", "460"]}
+        self.assertEqual(self.s.read_rejections(settings, time.time(), lines), {})
+        self.assertNotIn('"rejected"', self.journal())
+        self.assertEqual(self.moves, [])
+        self.assertEqual(self.s.refused_accounts(), ["B"])
+        self.assertEqual(self.s.usable_others(["B"], {"ip": "1.1.1.1"}, time.time()), [])
+
+    def test_logged_refusal_is_remembered(self):
+        real = P.parse_rejection
+        P.parse_rejection = lambda line, codes: ("Prov", 458) if 458 in codes else None
+        try:
+            self.s.read_rejections(DEFAULTS, time.time(), ["x"])
+        finally:
+            P.parse_rejection = real
+        self.assertEqual(self.s.vod_slow(self.REQ)["detail"], "the account refused recently")
+
+    def test_refusals_move_once_an_hour(self):
+        self.s.account_name = lambda request: "Prov"
+        real = P.exit_info, P.close_before_move
+        P.exit_info = lambda *a, **k: {"ip": "2.2.2.2"}
+        try:
+            self.assertTrue(self.s.vod_blocked({"port": 1, "budget": 0.5})["moved"])
+            self.s.moved_at = 0
+            self.assertEqual(self.s.vod_blocked({"port": 1, "budget": 0.5, "canary": True})["detail"],
+                             "one VOD exit change per hour")
+        finally:
+            P.exit_info, P.close_before_move = real
+        self.assertEqual(len(self.moves), 1)
+        self.assertIn("vod_gave_up", self.journal())
+
+    def test_route_and_toast(self):
+        self.assertEqual(P.generic_cause("Prov VOD slow on 1.1.1.1"), "slow")
+        self.assertTrue(P.exit_toast("vod_gave_up", {}))
+        self.s.vod_slow = lambda request: {"moved": False, "detail": request["vod"]}
+        server = P.http.server.ThreadingHTTPServer(("127.0.0.1", 0), P.block_handler(self.s))
+        P.threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}{P.SLOW_PATH}"
+            with P.urllib.request.urlopen(url, data=b'{"vod": "7"}', timeout=5) as answer:
+                self.assertIn(b'"7"', answer.read())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_proven_per_account(self):
+        e = P.record_health({}, "a", "x", True, 10)
+        e = P.record_health(e, "b", "y", True, 10)
+        self.assertEqual(P.proven_exits(e, 20, account="a"), {"x"})
 
 
 if __name__ == "__main__":

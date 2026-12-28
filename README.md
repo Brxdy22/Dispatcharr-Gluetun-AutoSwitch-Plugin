@@ -16,7 +16,7 @@ See [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover
 
 Copy this repository's files into `/data/plugins/gluetun_autoswitch` in your Dispatcharr data folder, then enable **Gluetun AutoSwitch** on the Plugins page.
 
-Or download `gluetun_autoswitch-1.9.2.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
+Or download `gluetun_autoswitch-1.9.6.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
 
 ## Use
 
@@ -58,6 +58,9 @@ Keep this key private: `GET /v1/vpn/settings` returns your VPN private key. For 
 - Switching at the first refused VOD and the background VOD check need [M3U Failover](https://github.com/Brxdy22/Dispatcharr-M3U-Failover) 1.2 or later in front of the account. It finds the refusal and asks this plugin to move, on `127.0.0.1:9733`.
 - Closing streams just before a switch needs [M3U Failover](https://github.com/Brxdy22/Dispatcharr-M3U-Failover) 1.2.1 or later. Update it first, because older versions pass that request on to your provider.
 - Drag to reorder and search in the Allowed countries and cities lists come from [Clean Titles](https://github.com/Brxdy22/Dispatcharr-Clean-Titles-Plugin). Without it the lists still work.
+- One VOD-driven move (slow or refused) is allowed per hour. If the VOD still fails after it, a "VOD still failing" pop-up says so once and the exit stays.
+- A provider's connection limit (HTTP 458 or 460) never moves the exit, even if picked in the rejection codes. A 458 still marks that account as refusing for 30 minutes.
+- A player app can report a stalling VOD with `POST /vod-slow` on `127.0.0.1:9733` (`{"account", "title", "vod", "sources", "others", "refused"}`). The exit moves only when no other account can serve the title, the account is not refusing and no exit moved in the last hour. Exits that passed for that account are preferred. `GET /vod-accounts` is read-only and lists the accounts that are refusing or blocked on this exit.
 - Run the tests with `python3 -m unittest test_plugin`.
 
 ## More by Brxdy22

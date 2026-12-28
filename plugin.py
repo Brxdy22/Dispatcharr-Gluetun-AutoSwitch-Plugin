@@ -186,6 +186,14 @@ BLOCK_HOST = "127.0.0.1"
 BLOCK_PORT = 9733
 OPEN_LISTENERS = []
 BLOCK_PATH = "/vod-blocked"
+SLOW_PATH = "/vod-slow"  # Zapp: the VOD someone is watching stalls or runs under its bitrate
+ACCOUNTS_PATH = "/vod-accounts"  # Zapp: GET, read-only: the accounts that will not serve a VOD now
+VOD_MOVE_SECONDS = HOUR  # one VOD-driven move (slow or refused) per this long
+VOD_MOVE_GRACE_SECONDS = 120  # stalls this soon after that move come from the move itself
+REFUSED_CODES = frozenset({403, 458, 520})  # the account will not serve now
+# A provider's connection limit says nothing about the exit: never a reason to move, even if picked.
+LIMIT_CODES = frozenset({458, 460})
+REFUSED_MEMORY_SECONDS = 30 * 60
 BLOCK_DAYS = 30
 BLOCKED_FIELD = "blocked_exits"
 BLOCKED_INFO_FIELD = "blocked_exits_info"
@@ -629,8 +637,15 @@ def record_health(entries, account, host, ok, now, city=None, days=HEALTH_DAYS):
     return entries
 
 
-def proven_exits(entries, now, days=HEALTH_DAYS):
-    """Hosts where every provider on record passed its latest check, and no check failed."""
+def proven_exits(entries, now, days=HEALTH_DAYS, account=None):
+    """Hosts where every provider on record passed its latest check, and no check failed.
+    With an account: the hosts where that account's latest check passed."""
+    if account:
+        return {
+            e["host"] for e in (entries or {}).values()
+            if e.get("account") == account and e.get("ok") and e.get("host")
+            and now - float(e.get("at") or 0) < days * 86400
+        }
     hosts, providers = {}, set()
     for entry in (entries or {}).values():
         if now - float(entry.get("at") or 0) >= days * 86400 or not entry.get("host"):
@@ -1357,7 +1372,7 @@ def generic_cause(cause):
     low = text.lower()
     if "manual" in low:
         return "manual"
-    if "vod" in low:
+    if "vod" in low and "slow" not in low:
         return "VOD refused"
     if "slow" in low or "speed" in low or "0.6x" in low:
         return "slow"
@@ -1380,6 +1395,8 @@ def exit_toast(event, details):
         old = left.get("city") or next(iter(before.get("cities") or []), None) or "previous exit"
         new = str(details.get("after") or "new exit").split(" (")[0]
         return "VPN exit changed", f"VPN exit changed: {old} -> {new} ({generic_cause(details.get('cause'))})"
+    if event == "vod_gave_up":
+        return "VOD still failing", "VOD still failing after one VPN exit change: no more changes this hour"
     if event == "slow_live":
         return "Provider slow", f"{details.get('account') or 'A provider'} live streams slow on {details.get('city') or 'this exit'}"
     if event == "blocked_exit":
@@ -1431,6 +1448,7 @@ class Store:
         self.blocked_lock = threading.Lock()
         self.health_path = os.path.join(data_dir, "health.json")
         self.paused_path = os.path.join(data_dir, "paused.json")
+        self.vod_move_path = os.path.join(data_dir, "vod_move.json")
         self.health_lock = threading.Lock()
 
     def health(self):
@@ -1439,6 +1457,13 @@ class Store:
     def note_health(self, account, host, ok, now, city=None):
         with self.health_lock:
             self._write_json(self.health_path, {"entries": record_health(self.health(), account, host, ok, now, city)})
+
+    def vod_move(self):
+        """The last VOD-driven move: {"at", "told"}, or {}."""
+        return self._read_json(self.vod_move_path)
+
+    def set_vod_move(self, value):
+        self._write_json(self.vod_move_path, value)
 
     def paused_before(self):
         return dict(self._read_json(self.paused_path).get("entries") or {})
@@ -1538,8 +1563,9 @@ class Store:
             return []
 
 
-def switch_exit(settings, store, cause, left=None):
-    """Move to the next allowed exit. Returns the city, or None if nothing moved."""
+def switch_exit(settings, store, cause, left=None, account=None):
+    """Move to the next allowed exit, preferring one proven for account. Returns the city,
+    or None if nothing moved."""
     gluetun = Gluetun(settings["gluetun_url"], settings.get("gluetun_api_key"))
     try:
         store.notify = bool(settings.get("notify_exit_events", True))
@@ -1554,6 +1580,8 @@ def switch_exit(settings, store, cause, left=None):
         try:
             health = store.health()
             scores, proven = exit_scores(health, time.time()), proven_exits(health, time.time())
+            if account:
+                proven = proven_exits(health, time.time(), account=account) or proven
         except Exception:
             scores, proven = {}, set()
     if blocked_hosts or hostnames or (scores and servers):
@@ -1665,6 +1693,7 @@ class Service:
         self.canary_chain, self.canary_chain_at = 0, 0.0
         self.canary_failed = set()  # accounts whose VOD canary or refusal failed on this exit
         self.refused_names, self.probed = [], 0
+        self.refused_at = {}  # account -> last time it answered a VOD with a refusal; kept over moves
 
     def note_health(self, settings, account, here, ok, now):
         """One result for this account on this exit, kept HEALTH_DAYS to rank later picks."""
@@ -1777,6 +1806,7 @@ class Service:
         account = self.account_name(request) or "unknown account"
         title = str(request.get("title") or "")[:80]
         settings = self.settings()
+        self.refused_at[account] = time.time()  # known refusing, whether or not anything moves
         if not settings["vod_block_switch"] and not request.get("background"):
             return {"moved": False, "detail": "Switch at the first blocked VOD is off"}
         if request.get("background") and settings["playback_only"]:
@@ -1801,6 +1831,8 @@ class Service:
             if not request.get("background"):
                 self.note_health(settings, account, here, False, now)
             self.canary_failed.add(account)
+            if now - float(self.store.vod_move().get("at") or 0) < VOD_MOVE_SECONDS:
+                return self.vod_give_up(account, title, "refused")
             reason = held_back(self.store.switches(), now, 0, int(settings["max_switches_per_hour"]),
                                proven=bool(request.get("canary")))
             if reason:
@@ -1813,6 +1845,7 @@ class Service:
                            accounts=[account], title=title, city=here.get("city"))
             if not switch_exit(settings, self.store, cause=[cause], left=here):
                 return {"moved": False, "detail": "no other exit to move to"}
+            self.store.set_vod_move({"at": time.time()})
             self.after_move(now)
             arrived = {}
             while time.monotonic() - started < budget:
@@ -1823,6 +1856,110 @@ class Service:
                     return {"moved": True, "ready": True, "exit": arrived.get("city")}
                 time.sleep(0.3)
             return {"moved": True, "ready": False, "detail": "the tunnel was not back in time"}
+        finally:
+            self.switch_lock.release()
+
+    def vod_give_up(self, account, title, why):
+        """The one VOD move of this hour was used and the VOD still fails: say so once."""
+        last = self.store.vod_move()
+        if not last.get("told"):
+            self.store.set_vod_move({**last, "told": True})
+            self.store.log("vod_gave_up", account=account, title=title,
+                           detail=f"still {why} after one exit change; no more this hour")
+        return {"moved": False, "detail": "one VOD exit change per hour"}
+
+    def refusing(self, account, now):
+        """This account refused (403, 458, 520) lately, or M3U Failover holds it for that."""
+        if now - self.refused_at.get(account.name, 0) < REFUSED_MEMORY_SECONDS:
+            return True
+        local = urllib.parse.urlsplit(account.server_url).hostname in LOCAL_HOSTS
+        return bool(local and refusal_pause(account.server_url))
+
+    def usable_others(self, names, here, now):
+        """The named accounts that can still serve: not refusing and not the reason this exit
+        was blocked. A name not known here counts as usable (when in doubt, no move). Zapp cuts
+        names at 80 characters."""
+        known = {a.name[:80]: a for a in self.current_accounts(now)}
+        blocked = set()
+        for entry in active_blocks(self.store.blocked()[0], now).values():
+            if here.get("ip") and entry.get("ip") == here["ip"]:
+                blocked.update(entry.get("accounts") or ())
+        usable = []
+        for name in names[:20]:
+            account = known.get(str(name)[:80])
+            if account is None or (account.name not in blocked and not self.refusing(account, now)):
+                usable.append(name)
+        return usable
+
+    def refused_accounts(self):
+        """Names of the accounts refusing lately or that the current exit is blocked for. Reads what
+        is already known: no provider request, no exit lookup."""
+        now = time.time()
+        here = self.exit_seen
+        blocked = set()
+        for entry in active_blocks(self.store.blocked()[0], now).values():
+            if here.get("ip") and entry.get("ip") == here["ip"]:
+                blocked.update(entry.get("accounts") or ())
+        return [a.name[:80] for a in self.current_accounts(now)
+                if a.name in blocked or self.refusing(a, now)]
+
+    def vod_slow(self, request):
+        """Zapp's watched VOD is stalling or runs under its bitrate. Moves once, and only
+        when this title has no other usable source, no exit moved in the last hour and the
+        account is not refusing (moving cannot fix those). "others" names the title's other
+        accounts Zapp would still use; the ones refusing or blocked here are discounted.
+        Without it "sources" (a count) decides."""
+        account = str(request.get("account") or "")[:80]
+        title = str(request.get("title") or "")[:80]
+        vod = str(request.get("vod") or "")[:20]
+
+        def skip(reason):
+            self.store.log("vod_slow_skip", account=account, title=title, vod=vod, reason=reason)
+            return {"moved": False, "detail": reason}
+
+        settings = self.settings()
+        if not self.switch_lock.acquire(timeout=5):
+            return skip("another switch is still running")
+        try:
+            now = time.time()
+            last = float(self.store.vod_move().get("at") or 0)
+            if now - last < VOD_MOVE_SECONDS:
+                if now - last < VOD_MOVE_GRACE_SECONDS:
+                    return skip("the exit moved moments ago")
+                return self.vod_give_up(account, title, "slow")
+            others = request.get("others")
+            if not isinstance(others, list):
+                others = None
+                if request.get("sources") != 1:
+                    return skip("another source has this title")
+            if any(now - moment < HOUR for moment in self.store.switches()):
+                return skip("an exit moved in the last hour")
+            found = next((a for a in self.current_accounts(now) if a.name == account), None)
+            if found is None:
+                return skip("unknown account")
+            if self.refusing(found, now) or request.get("refused") in REFUSED_CODES:
+                return skip("the account refused recently")
+            here = self.current_exit(now)
+            if not here.get("ip"):
+                return skip("the current exit could not be read")
+            if others and self.usable_others(others, here, now):
+                return skip("another source has this title")
+            cause = f"{account} VOD slow on {here['ip']} ({title})"
+            if not settings["auto_switch"]:
+                self.store.log("would_switch", causes=[cause], exit=here)
+                return {"moved": False, "detail": "Auto switch is off"}
+            download = measure_download(EXIT_CHECK_DOWN_SECONDS)
+            ping = provider_pings([found])[0].get(account)
+            self.store.log("vod_slow_check", account=account, title=title, vod=vod, ip=here.get("ip"),
+                           city=here.get("city"), hostname=here.get("hostname"),
+                           download=None if download is None else round(download, 1),
+                           ping=None if ping is None else round(ping))
+            self.note_health(settings, account, here, False, now)
+            if not switch_exit(settings, self.store, cause=[cause], left=here, account=account):
+                return {"moved": False, "detail": "no other exit to move to"}
+            self.store.set_vod_move({"at": time.time()})
+            self.after_move(now)
+            return {"moved": True, "ready": False}
         finally:
             self.switch_lock.release()
 
@@ -2276,9 +2413,12 @@ class Service:
             publish_speed(text)
 
     def read_rejections(self, settings, now, lines):
-        codes = parse_codes(settings["reject_codes"])
+        codes = parse_codes(settings["reject_codes"]) - LIMIT_CODES
         window = float(settings["reject_window_minutes"]) * 60
         for line in lines:
+            refusal = parse_rejection(line, REFUSED_CODES)
+            if refusal:
+                self.refused_at[refusal[0]] = now
             found = parse_rejection(line, codes)
             if found:
                 self.rejections.add(found[0], now)
@@ -2533,7 +2673,8 @@ os.register_at_fork(after_in_child=close_in_child)
 
 
 def block_handler(service):
-    """Requests from m3u-failover: POST /vod-blocked {"port", "account", "title", "budget"}."""
+    """Requests from m3u-failover: POST /vod-blocked {"port", "account", "title", "budget"}, and from Zapp:
+    POST /vod-slow {"account", "title", "vod", "sources", "refused"}; GET /vod-accounts -> {"refused": [names]}."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -2550,17 +2691,24 @@ def block_handler(service):
             self.wfile.flush()
 
         def do_GET(self):
+            if self.path == ACCOUNTS_PATH:
+                try:
+                    return self.reply({"refused": service.refused_accounts()})
+                except Exception:
+                    logger.exception("Gluetun AutoSwitch: account list failed")
+                    return self.reply({"refused": []})
             self.reply({"service": "gluetun_autoswitch", "path": BLOCK_PATH})
 
         def do_POST(self):
-            if self.path != BLOCK_PATH:
+            routes = {BLOCK_PATH: service.vod_blocked, SLOW_PATH: service.vod_slow}
+            if self.path not in routes:
                 return self.reply({"moved": False, "detail": "unknown path"})
             try:
                 length = min(int(self.headers.get("Content-Length") or 0), 4096)
                 request = json.loads(self.rfile.read(length) or b"{}")
-                answer = service.vod_blocked(request if isinstance(request, dict) else {})
+                answer = routes[self.path](request if isinstance(request, dict) else {})
             except Exception as error:
-                logger.exception("Gluetun AutoSwitch: VOD block request failed")
+                logger.exception("Gluetun AutoSwitch: VOD request failed")
                 answer = {"moved": False, "detail": f"error: {type(error).__name__}"}
             try:
                 self.reply(answer)
@@ -2765,7 +2913,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.9.2"
+    version = "1.9.6"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
