@@ -1334,6 +1334,111 @@ class Repair(unittest.TestCase):
         self.assertIsNone(self.s.repairs)
         self.assertIn("repair_gave_up", "".join(self.s.store.recent(5)))
 
+class Hunt(unittest.TestCase):
+    NAMES = ("exit_info", "switch_exit", "publish_blocked", "drop_live", "ask_vod_check",
+             "read_proxy_status", "fetch_status", "connect_ms")
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.s = P.Service({"data_dir": self.dir.name, "settings": {"auto_switch": True}})
+        self.s.accounts = [P.Account("Provider A", "http://127.0.0.1:8091", "u", "p", "")]
+        self.s.accounts_at = 1e12
+        self.saved = {n: getattr(P, n) for n in self.NAMES}
+        self.hosts = 0
+        self.moves = []
+        P.exit_info = lambda timeout=10: {"ip": f"10.0.0.{self.hosts}", "hostname": f"host-{self.hosts}"}
+        P.switch_exit = self.switch
+        P.publish_blocked = lambda hosts, text: None
+        P.drop_live = lambda accounts: 0
+        P.read_proxy_status = lambda url: None
+        self.refused_until = 3
+        P.ask_vod_check = lambda url, forget=False: {"checked": True, "refused": self.hosts < self.refused_until}
+
+    def tearDown(self):
+        for name, value in self.saved.items():
+            setattr(P, name, value)
+        self.dir.cleanup()
+
+    def switch(self, *a, **k):
+        self.moves.append(k)
+        self.hosts += 1
+        return "x"
+
+    def run_for(self, seconds, start=None):
+        start = start or time.time()
+        for t in range(0, seconds, 10):
+            self.s.moved_at = 0
+            self.s.hunt_step(self.s.settings(), start + t)
+
+    def background(self):
+        return self.s.vod_blocked({"port": 8091, "budget": 0.5, "background": True})
+
+    def test_background_refusal_chains_moves_until_it_passes(self):
+        self.assertFalse(self.background()["moved"])
+        self.run_for(600)
+        self.assertEqual(len(self.moves), 3)
+        self.assertEqual(self.s.store.hunt()["accounts"], [])
+        self.assertEqual(sorted(self.s.store.blocked()[0]), ["host-0", "host-1", "host-2"])
+        self.assertIn("hunt_passed", "".join(self.s.store.recent(3)))
+
+    def test_never_cuts_working_playback(self):
+        self.background()
+        self.s.busy = True
+        self.run_for(600)
+        self.assertEqual(self.moves, [])
+        self.s.busy = False
+        self.run_for(600, time.time() + 700)
+        self.assertEqual(len(self.moves), 3)
+
+    def test_bound_then_an_hour_off(self):
+        self.refused_until = 1000
+        self.background()
+        start = time.time()
+        self.run_for(1800, start)
+        self.assertEqual(len(self.moves), P.HUNT_MAX_MOVES)
+        self.assertIn("hunt_backoff", "".join(self.s.store.recent(5)))
+        self.run_for(1800, start + 3900)
+        self.assertEqual(len(self.moves), 2 * P.HUNT_MAX_MOVES)
+
+    def test_dead_tunnel_gives_no_verdict(self):
+        self.background()
+        P.exit_info = lambda timeout=10: {"error": "URLError"}
+        self.run_for(300)
+        self.assertEqual(self.moves, [])
+        self.assertEqual(self.s.store.hunt()["accounts"], ["Provider A"])
+
+    def test_a_new_403_pause_counts_as_refused(self):
+        self.refused_until = 0
+        P.read_proxy_status = lambda url: {"paused_seconds": 30, "pause_reason": "HTTP 403 from x"}
+        self.assertFalse(self.s.verdict(self.s.accounts[0]))
+        self.s.store.set_paused_before({"http://127.0.0.1:8091": "HTTP 403 from x"})
+        self.assertTrue(self.s.verdict(self.s.accounts[0]))
+
+    def test_no_title_falls_back_to_the_login(self):
+        P.ask_vod_check = lambda url, forget=False: {"checked": False, "detail": "no title has played yet"}
+        for status, expected in ((200, True), (403, False), (503, None)):
+            P.fetch_status = lambda url, agent: (status, b"")
+            self.assertIs(self.s.verdict(self.s.accounts[0]), expected)
+        P.ask_vod_check = lambda url, forget=False: {"checked": False, "detail": "streaming now"}
+        self.assertIsNone(self.s.verdict(self.s.accounts[0]))
+
+    def test_watchdog_repairs_a_dead_tunnel_from_any_move(self):
+        P.exit_info = lambda timeout=10: {"error": "URLError"}
+        P.connect_ms = lambda host, port, tries=3: None
+        self.s.dead_exit = lambda settings: {"hostname": "host-dead"}
+        for t in range(0, 130, 10):
+            self.s.watch_tunnel(self.s.settings(), 1000 + t)
+            self.s.check_tunnel(self.s.settings(), 1000 + t)
+        self.assertGreaterEqual(len(self.moves), 1)
+        self.assertEqual(self.moves[0]["left"], {"hostname": "host-dead"})
+
+    def test_watchdog_trusts_a_working_connection(self):
+        P.exit_info = lambda timeout=10: {"error": "URLError"}
+        P.connect_ms = lambda host, port, tries=3: 20.0
+        for t in range(0, 600, 10):
+            self.s.watch_tunnel(self.s.settings(), 1000 + t)
+        self.assertIsNone(self.s.repairs)
+
 class SelectionFields(unittest.TestCase):
     SERVERS = {"USA": ["Ashburn VA", "Boston MA"], "Canada": ["Toronto"], "Sweden": ["Malmo"]}
 
@@ -2344,19 +2449,16 @@ class VodSlow(unittest.TestCase):
             P.parse_rejection = real
         self.assertEqual(self.s.vod_slow(self.REQ)["detail"], "the account refused recently")
 
-    def test_refusals_move_once_an_hour(self):
+    def test_slow_move_does_not_stop_a_refusal_hunt(self):
         self.s.account_name = lambda request: "Prov"
-        real = P.exit_info, P.close_before_move
+        self.s.store.set_vod_move({"at": time.time()})
+        real = P.exit_info
         P.exit_info = lambda *a, **k: {"ip": "2.2.2.2"}
         try:
             self.assertTrue(self.s.vod_blocked({"port": 1, "budget": 0.5})["moved"])
-            self.s.moved_at = 0
-            self.assertEqual(self.s.vod_blocked({"port": 1, "budget": 0.5, "canary": True})["detail"],
-                             "one VOD exit change per hour")
         finally:
-            P.exit_info, P.close_before_move = real
+            P.exit_info = real
         self.assertEqual(len(self.moves), 1)
-        self.assertIn("vod_gave_up", self.journal())
 
     def test_route_and_toast(self):
         self.assertEqual(P.generic_cause("Prov VOD slow on 1.1.1.1"), "slow")

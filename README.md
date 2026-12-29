@@ -47,7 +47,7 @@ Keep this key private: `GET /v1/vpn/settings` returns your VPN private key. For 
 ## Notes
 
 - **Remember which exits work for each account** (`exit_health`, on by default): records OK or failed per account and exit for 7 days, in a `health.json` file the plugin creates in its data folder, and prefers exits with a better record when picking the next one. Shown in **Check status**.
-- **Check VOD right after a move** (`canary_after_move`, on by default): about 10 seconds after a move, each account's VOD canary is asked through M3U Failover, with a second look 35 seconds later. If one is refused, the next best exit is tried at once, at most twice in 5 minutes, because providers hold a slot after a move.
+- **Check VOD right after a move** (`canary_after_move`, on by default): about 10 seconds after a move, each account's VOD canary is asked through M3U Failover, with a second look 35 seconds later. If one is refused, the hunt below takes over.
 - **Move when one provider's live streams stay slow** (`slow_live_check`, on by default): if every live channel of one provider delivers under half of real time for `slow_live_seconds` (default 90) while someone watches, that provider is marked failed on this exit in exit health and the exit moves, unless every other exit it tried also failed. Other providers staying fast does not stop it. A "Provider slow" pop-up is shown. It follows the hourly limit and cooldown.
 - A failed exit check or canary skips the hourly switch limit, but never a hard cap of 6 switches an hour.
 - One provider refusing logins while the others log in is treated as that provider's problem, not the exit's, unless its VOD canary also failed. Repeated refusals are logged once per change, not every round.
@@ -58,7 +58,9 @@ Keep this key private: `GET /v1/vpn/settings` returns your VPN private key. For 
 - Switching at the first refused VOD and the background VOD check need [M3U Failover](https://github.com/Brxdy22/Dispatcharr-M3U-Failover) 1.2 or later in front of the account. It finds the refusal and asks this plugin to move, on `127.0.0.1:9733`.
 - Closing streams just before a switch needs [M3U Failover](https://github.com/Brxdy22/Dispatcharr-M3U-Failover) 1.2.1 or later. Update it first, because older versions pass that request on to your provider.
 - Drag to reorder and search in the Allowed countries and cities lists come from [Clean Titles](https://github.com/Brxdy22/Dispatcharr-Clean-Titles-Plugin). Without it the lists still work.
-- One VOD-driven move (slow or refused) is allowed per hour. If the VOD still fails after it, a "VOD still failing" pop-up says so once and the exit stays.
+- A refused account starts a hunt: the exit for it is blocked and the plugin moves until the account passes, up to 8 moves an hour, then waits an hour. It never moves while working playback is open.
+- If the tunnel stays dead, however it got there, the plugin moves to another exit (up to 5 tries, then an hour off).
+- One move for a slow VOD is allowed per hour. If the VOD still fails after it, a "VOD still failing" pop-up says so once and the exit stays.
 - A provider's connection limit (HTTP 458 or 460) never moves the exit, even if picked in the rejection codes. A 458 still marks that account as refusing for 30 minutes.
 - A player app can report a stalling VOD with `POST /vod-slow` on `127.0.0.1:9733` (`{"account", "title", "vod", "sources", "others", "refused"}`). The exit moves only when no other account can serve the title, the account is not refusing and no exit moved in the last hour. Exits that passed for that account are preferred. `GET /vod-accounts` is read-only and lists the accounts that are refusing or blocked on this exit.
 - Run the tests with `python3 -m unittest test_plugin`.

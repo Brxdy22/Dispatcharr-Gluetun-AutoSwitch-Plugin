@@ -168,6 +168,17 @@ PROBE_TIMEOUT = 15
 ACCOUNTS_REFRESH_SECONDS = 900
 REPAIR_SECONDS = 60
 MAX_REPAIRS = 5
+# 1.9.7 design notes (keep when editing):
+# - A refused local account starts a "hunt" (hunt.json): check, block the exit for it, move,
+#   until it passes. Background/canary findings only queue; the hunt never cuts working playback.
+# - "One VOD move per hour" (vod_move.json) limits slow VOD only, not refusals.
+# - The watchdog repairs a dead tunnel however it died; before, only our own moves armed it.
+REPAIR_BACKOFF_SECONDS = 3600  # after MAX_REPAIRS moves without a tunnel, wait this long
+DEAD_STRIKES = 2  # watchdog reads in a row with no tunnel before it moves
+TUNNEL_PROBE = ("1.1.1.1", 443)  # second opinion: the exit check service alone may be down
+HUNT_SPACING_SECONDS = 30  # between a hunt move and its verdict
+HUNT_MAX_MOVES = 8  # hunt moves within HUNT_BACKOFF_SECONDS, then it waits
+HUNT_BACKOFF_SECONDS = 3600
 PROXY_FORBIDDEN = re.compile(r"\bHTTP 403 from (?P<url>\S+)")
 STREAM_FORBIDDEN = re.compile(
     r"Stream process error for channel (?P<channel>[0-9a-f-]{36}): .*\bHTTP Error 403\b"
@@ -1449,6 +1460,7 @@ class Store:
         self.health_path = os.path.join(data_dir, "health.json")
         self.paused_path = os.path.join(data_dir, "paused.json")
         self.vod_move_path = os.path.join(data_dir, "vod_move.json")
+        self.hunt_path = os.path.join(data_dir, "hunt.json")
         self.health_lock = threading.Lock()
 
     def health(self):
@@ -1464,6 +1476,13 @@ class Store:
 
     def set_vod_move(self, value):
         self._write_json(self.vod_move_path, value)
+
+    def hunt(self):
+        """The search for an unblocked exit: {"accounts", "moves", "next_at", "waiting"}, or {}."""
+        return self._read_json(self.hunt_path)
+
+    def set_hunt(self, value):
+        self._write_json(self.hunt_path, value)
 
     def paused_before(self):
         return dict(self._read_json(self.paused_path).get("entries") or {})
@@ -1694,6 +1713,8 @@ class Service:
         self.canary_failed = set()  # accounts whose VOD canary or refusal failed on this exit
         self.refused_names, self.probed = [], 0
         self.refused_at = {}  # account -> last time it answered a VOD with a refusal; kept over moves
+        self.busy = False  # playback that works is open: a hunt waits
+        self.dead_strikes, self.watchdog_at, self.quiet_until = 0, 0.0, 0.0
 
     def note_health(self, settings, account, here, ok, now):
         """One result for this account on this exit, kept HEALTH_DAYS to rank later picks."""
@@ -1809,11 +1830,26 @@ class Service:
         self.refused_at[account] = time.time()  # known refusing, whether or not anything moves
         if not settings["vod_block_switch"] and not request.get("background"):
             return {"moved": False, "detail": "Switch at the first blocked VOD is off"}
-        if request.get("background") and settings["playback_only"]:
-            # Nobody is playing it: the next real request is refused and moves at once.
+        found = self.local_account(account)
+        # Background and canary findings never move from here: the hunt confirms them and moves
+        # once nothing that works would be cut. So does anything during a hunt that would cut it.
+        quiet = bool(request.get("background") or request.get("canary"))
+        if found and settings["auto_switch"]:
+            hunt = self.store.hunt()
+            active = bool(hunt.get("accounts"))
+            waiting = float(hunt.get("next_at") or 0) - time.time()
+            self.hunt_add(account)
+            if quiet:
+                return {"moved": False, "detail": "hunting for an exit that is not blocked"}
+            if active and (self.busy or waiting > HUNT_SPACING_SECONDS
+                           or len(self.hunt_moves(time.time())) >= HUNT_MAX_MOVES):
+                return {"moved": False, "detail": "the hunt for an unblocked exit is waiting"}
+        elif request.get("background") and settings["playback_only"]:
             self.store.log("would_switch", causes=[f"{account} refused VOD in the background check"],
                            detail="playback is not failing: Only switch when playback fails is on")
             return {"moved": False, "detail": "Only switch when playback fails is on"}
+        else:
+            active = False
         if not self.switch_lock.acquire(timeout=budget):
             return {"moved": False, "detail": "another switch is still running"}
         try:
@@ -1831,10 +1867,10 @@ class Service:
             if not request.get("background"):
                 self.note_health(settings, account, here, False, now)
             self.canary_failed.add(account)
-            if now - float(self.store.vod_move().get("at") or 0) < VOD_MOVE_SECONDS:
-                return self.vod_give_up(account, title, "refused")
-            reason = held_back(self.store.switches(), now, 0, int(settings["max_switches_per_hour"]),
-                               proven=bool(request.get("canary")))
+            # A hunt already running has its own bound.
+            reason = "" if active else held_back(
+                self.store.switches(), now, 0, int(settings["max_switches_per_hour"]),
+                proven=bool(request.get("canary")))
             if reason:
                 self.store.log("held_back", reason=reason, causes=[cause])
                 return {"moved": False, "detail": reason}
@@ -1847,6 +1883,8 @@ class Service:
                 return {"moved": False, "detail": "no other exit to move to"}
             self.store.set_vod_move({"at": time.time()})
             self.after_move(now)
+            if found:
+                self.hunt_moved(time.time())
             arrived = {}
             while time.monotonic() - started < budget:
                 arrived = exit_info(timeout=1.5)
@@ -1858,6 +1896,141 @@ class Service:
             return {"moved": True, "ready": False, "detail": "the tunnel was not back in time"}
         finally:
             self.switch_lock.release()
+
+    def local_account(self, name):
+        """The account of that name when it goes through m3u-failover, so it can be checked."""
+        return next((a for a in self.current_accounts(time.time())
+                     if a.name == name and urllib.parse.urlsplit(a.server_url).hostname in LOCAL_HOSTS), None)
+
+    def hunt_add(self, name):
+        hunt = self.store.hunt()
+        accounts = list(hunt.get("accounts") or [])
+        if name in accounts:
+            return
+        if not accounts:
+            self.store.log("hunt_started", account=name,
+                           detail="moving until this account is no longer refused")
+            hunt["next_at"] = max(float(hunt.get("next_at") or 0), 0)
+        self.store.set_hunt({**hunt, "accounts": accounts + [name]})
+
+    def hunt_moves(self, now):
+        return [t for t in self.store.hunt().get("moves") or [] if now - t < HUNT_BACKOFF_SECONDS]
+
+    def hunt_moved(self, now):
+        self.store.set_hunt({**self.store.hunt(), "moves": self.hunt_moves(now) + [now],
+                             "next_at": now + HUNT_SPACING_SECONDS, "waiting": ""})
+
+    def hunt_wait(self, now, why, seconds=HUNT_SPACING_SECONDS, event="hunt_waiting"):
+        hunt = self.store.hunt()
+        if hunt.get("waiting") != why:
+            self.store.log(event, accounts=hunt.get("accounts"), reason=why)
+        self.store.set_hunt({**hunt, "next_at": now + seconds, "waiting": why})
+
+    def verdict(self, account):
+        """True when the account passes on this exit, False when refused, None when unknown."""
+        answer = ask_vod_check(account.server_url)
+        pause = refusal_pause(account.server_url)
+        if answer.get("refused") or (pause and pause != self.store.paused_before().get(account.server_url)):
+            return False
+        if answer.get("checked"):
+            return True
+        if not answer or answer.get("detail") == "streaming now":
+            return None
+        status = fetch_status(probe_url(account), account.user_agent)[0]  # no title to ask: the login
+        if status == 403 or status in REFUSED_STATUSES:
+            return False
+        return True if status == 200 else None
+
+    def working_playback(self, readings, watching):
+        """Playback an exit change would cut while it works, here or through m3u-failover."""
+        if watching and (not readings or any(r["speed"] is None or r["speed"] >= FAIL_SPEED for r in readings)):
+            return True
+        for account in self.current_accounts(time.time()):
+            if urllib.parse.urlsplit(account.server_url).hostname in LOCAL_HOSTS:
+                if (read_proxy_status(account.server_url) or {}).get("active_streams"):
+                    return True
+        return False
+
+    def hunt_step(self, settings, now):
+        """A refused account: check it on this exit, and move (blocking the exit) until it passes."""
+        hunt = self.store.hunt()
+        if not hunt.get("accounts") or now < float(hunt.get("next_at") or 0):
+            return
+        if not settings["auto_switch"] or now - self.moved_at < HUNT_SPACING_SECONDS:
+            return
+        if not self.switch_lock.acquire(blocking=False):
+            return
+        try:
+            here = self.current_exit(now, max_age=0)
+            if not here.get("ip"):
+                return self.hunt_wait(now, "the tunnel is down")
+            refused, unknown, left = [], [], []
+            for name in hunt["accounts"]:
+                account = self.local_account(name)
+                if account is None:
+                    continue
+                result = self.verdict(account)
+                if result is True:
+                    self.note_health(settings, name, here, True, now)
+                    self.refused_at.pop(name, None)
+                    self.store.log("hunt_passed", account=name, exit=here.get("hostname"), city=here.get("city"))
+                    continue
+                left.append(name)
+                (refused if result is False else unknown).append(name)
+            hunt = {**self.store.hunt(), "accounts": left}
+            self.store.set_hunt(hunt)
+            if not refused:
+                if unknown:
+                    self.hunt_wait(now, "no verdict yet")
+                return
+            for name in refused:
+                self.note_health(settings, name, here, False, now)
+                self.refused_at[name] = now
+                self.canary_failed.add(name)
+            if self.busy:
+                return self.hunt_wait(now, "something is playing")
+            if len(self.hunt_moves(now)) >= HUNT_MAX_MOVES:
+                return self.hunt_wait(now, f"{HUNT_MAX_MOVES} exits tried", HUNT_BACKOFF_SECONDS, "hunt_backoff")
+            with self.store.blocked_lock:
+                entries, version = self.store.blocked()
+                entries = active_blocks(entries, now)
+                for name in refused:
+                    entries = add_block(entries, here, name, now)
+                self.store.set_blocked(entries, version + 1)
+            self.store.log("blocked_exit", exits=[here.get("hostname") or here["ip"]], ip=here["ip"],
+                           accounts=refused, city=here.get("city"))
+            cause = [f"{name} refused on {here['ip']}" for name in refused]
+            if not switch_exit(settings, self.store, cause=cause, left=here, account=refused[0]):
+                return self.hunt_wait(now, "no other exit to move to", HUNT_BACKOFF_SECONDS, "hunt_backoff")
+            self.after_move(now)
+            self.hunt_moved(now)
+            self.stop_event and self.stop_event.wait(DROP_AFTER_SECONDS)
+            self.drop_streams(time.time())
+            self.sync_blocked(settings, time.time())
+        finally:
+            self.switch_lock.release()
+
+    def watch_tunnel(self, settings, now):
+        """Any dead tunnel, whatever moved it (or nothing did), starts the repair moves."""
+        if self.repairs is not None or now < self.watchdog_at or now < self.quiet_until:
+            return
+        self.watchdog_at = now + REPAIR_SECONDS
+        if not settings["auto_switch"] or exit_info().get("ip") or connect_ms(*TUNNEL_PROBE) is not None:
+            self.dead_strikes = 0
+            return
+        self.dead_strikes += 1
+        if self.dead_strikes >= DEAD_STRIKES:
+            self.dead_strikes = 0
+            self.store.log("tunnel_dead", detail="no connection through the exit")
+            self.repairs, self.repair_at = 0, now
+
+    def dead_exit(self, settings):
+        """The server Gluetun is stuck on, as `left` for switch_exit."""
+        try:
+            hosts = Gluetun(settings["gluetun_url"], settings.get("gluetun_api_key")).selection()[2]
+        except Exception:
+            return None
+        return {"hostname": hosts[0]} if len(hosts) == 1 else None
 
     def vod_give_up(self, account, title, why):
         """The one VOD move of this hour was used and the VOD still fails: say so once."""
@@ -2167,6 +2340,7 @@ class Service:
         if settings["playback_only"]:
             # Mild slowness is usually the feed: only a stream that is really failing moves.
             minimum, sustain = min(minimum, FAIL_SPEED), fail_seconds(settings)
+        self.watch_tunnel(settings, now)
         self.check_tunnel(settings, now)
         self.sync_speed(settings)
         self.notice_moves(now)
@@ -2192,8 +2366,10 @@ class Service:
         polite = self.check_blocked(lines, now) + self.probe_accounts(settings, now)
         watching = self.someone_watching(readings, now)
         polite += self.speed_health(settings, now, watching)
+        self.busy = self.working_playback(readings, watching)
         self.vod_check(settings, now, watching)
         self.canary_after_move(settings, now)
+        self.hunt_step(settings, now)
         self.store.set_status({
             "at": now, "streams": readings, "rejections": counts,
             "login_refusal_rounds": self.refused_streak,
@@ -2202,6 +2378,7 @@ class Service:
             "blocked_exits": sorted(blocked_exits),
             "listening": bool(self.listener),
             "last_vod_check": self.vod_check_last,
+            "hunting": self.store.hunt().get("accounts") or [],
             "auto_switch": bool(settings["auto_switch"]),
         })
         action, causes = route(urgent, polite, watching)
@@ -2515,14 +2692,17 @@ class Service:
             return
         if self.repairs >= MAX_REPAIRS:
             self.store.log("repair_gave_up", attempts=self.repairs)
-            self.repairs = None
+            self.repairs, self.quiet_until = None, now + REPAIR_BACKOFF_SECONDS
             return
         if not self.switch_lock.acquire(blocking=False):
             return
         try:
             self.repairs += 1
             self.repair_at = now + REPAIR_SECONDS
-            switch_exit(settings, self.store, cause="the tunnel did not come back")
+            left = self.dead_exit(settings)
+            if left:
+                self.note_health(settings, "exit check", left, False, now)
+            switch_exit(settings, self.store, cause="the tunnel did not come back", left=left)
         finally:
             self.switch_lock.release()
 
@@ -2913,7 +3093,7 @@ def watch_requests():
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.9.6"
+    version = "1.9.7"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
