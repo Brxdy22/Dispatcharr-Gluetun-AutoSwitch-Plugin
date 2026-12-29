@@ -179,6 +179,21 @@ MAX_REPAIRS = 5
 #   until it passes. Background/canary findings only queue; the hunt never cuts working playback.
 # - "One VOD move per hour" (vod_move.json) limits slow VOD only, not refusals.
 # - The watchdog repairs a dead tunnel however it died; before, only our own moves armed it.
+# 1.10.0.1 design notes (HTTP 52x on login):
+# - /__vod_check passes on 52x (not "missing", not 403), so the hunt also asks for the login:
+#   52x there is a refusal. Before, a hunt "passed" while every login answered 520.
+# - Login checks answering 52x probe_refusals times in a row start a hunt for that account.
+#   The polite "login refused" cause never moves under playback_only; the hunt never cuts
+#   working playback, so it is safe there.
+# - 52x inside SLOT_HOLD_SECONDS of a move may be the provider still holding the old exit's
+#   slot: no verdict, no strike, or one move would chain into the next.
+# - A provider outage answers 52x on every exit and looks the same as a blocked one. So a
+#   refusal that is only 52x (m3u-failover's "http52x" notice, or our own login strikes) blocks
+#   the exit for HTTP52_BLOCK_HOURS, not 30 days, and moves at most HTTP52_MAX_MOVES times per
+#   HTTP52_WINDOW_SECONDS; then the account leaves the hunt. The notice never moves by itself.
+HTTP52_BLOCK_HOURS = 1
+HTTP52_MAX_MOVES = 3
+HTTP52_WINDOW_SECONDS = 2 * 3600
 REPAIR_BACKOFF_SECONDS = 3600  # after MAX_REPAIRS moves without a tunnel, wait this long
 DEAD_STRIKES = 2  # watchdog reads in a row with no tunnel before it moves
 TUNNEL_PROBE = ("1.1.1.1", 443)  # second opinion: the exit check service alone may be down
@@ -1777,6 +1792,8 @@ class Service:
         self.accounts = []
         self.accounts_at = 0.0
         self.probe_at = 0.0
+        self.login_strikes = {}  # account name: login checks in a row that answered 52x
+        self.only_52x = set()  # accounts whose last hunt verdict was a 52x login and nothing worse
         self.refused_streak = 0
         self.blocked = {}
         self.block_check_at = 0.0
@@ -1995,6 +2012,8 @@ class Service:
         title = str(request.get("title") or "")[:80]
         settings = self.settings()
         self.refused_at[account] = time.time()  # known refusing, whether or not anything moves
+        if request.get("kind") == "http52x":
+            return self.http52x_notice(account, settings)
         if not settings["vod_block_switch"] and not request.get("background"):
             return {"moved": False, "detail": "Switch at the first blocked VOD is off"}
         found = self.local_account(account)
@@ -2064,6 +2083,24 @@ class Service:
         finally:
             self.switch_lock.release()
 
+    def http52x_notice(self, account, settings):
+        """m3u-failover confirmed every server of the account answering 52x. Queue a hunt:
+        it checks the login itself and never cuts working playback."""
+        if not settings["auto_switch"]:
+            self.store.log("would_switch", causes=[f"{account}: HTTP 52x on every server"])
+            return {"moved": False, "detail": "Auto switch is off"}
+        if not self.local_account(account):
+            return {"moved": False, "detail": "unknown account"}
+        if len(self.http52x_moves(account, time.time())) >= HTTP52_MAX_MOVES:
+            return {"moved": False, "detail": "still 52x after several exits: likely a provider outage"}
+        self.hunt_add(account)
+        return {"moved": False, "detail": "hunting for an exit that is not blocked"}
+
+    def http52x_moves(self, name, now):
+        """When this account's 52x answers last moved the exit, inside the window."""
+        moves = (self.store.hunt().get("moves_52x") or {}).get(name) or []
+        return [t for t in moves if now - t < HTTP52_WINDOW_SECONDS]
+
     def local_account(self, name):
         """The account of that name when it goes through m3u-failover, so it can be checked."""
         return next((a for a in self.current_accounts(time.time())
@@ -2095,16 +2132,23 @@ class Service:
 
     def verdict(self, account):
         """True when the account passes on this exit, False when refused, None when unknown."""
+        self.only_52x.discard(account.name)
         answer = ask_vod_check(account.server_url)
         pause = refusal_pause(account.server_url)
         if answer.get("refused") or (pause and pause != self.store.paused_before().get(account.server_url)):
             return False
-        if answer.get("checked"):
-            return True
         if not answer or answer.get("detail") == "streaming now":
-            return None
-        status = fetch_status(probe_url(account), account.user_agent)[0]  # no title to ask: the login
-        if status == 403 or status in REFUSED_STATUSES:
+            if not answer.get("checked"):
+                return None
+        status = fetch_status(probe_url(account), account.user_agent)[0]
+        if status in REFUSED_STATUSES:  # titles can "pass" on 52x, so the login decides
+            if time.time() - self.moved_at < SLOT_HOLD_SECONDS:
+                return None
+            self.only_52x.add(account.name)
+            return False
+        if answer.get("checked"):
+            return None if status in (None, 503) else True
+        if status == 403:  # no title to ask: the login is all there is
             return False
         return True if status == 200 else None
 
@@ -2144,6 +2188,12 @@ class Service:
                     continue
                 left.append(name)
                 (refused if result is False else unknown).append(name)
+            for name in [n for n in refused if n in self.only_52x
+                         and len(self.http52x_moves(n, now)) >= HTTP52_MAX_MOVES]:
+                refused.remove(name)
+                left.remove(name)
+                self.store.log("hunt_gave_up", account=name,
+                               reason="still 52x after several exits: likely a provider outage")
             hunt = {**self.store.hunt(), "accounts": left}
             self.store.set_hunt(hunt)
             if not refused:
@@ -2162,7 +2212,8 @@ class Service:
                 entries, version = self.store.blocked()
                 entries = active_blocks(entries, now)
                 for name in refused:
-                    entries = add_block(entries, here, name, now)
+                    days = HTTP52_BLOCK_HOURS / 24 if name in self.only_52x else BLOCK_DAYS
+                    entries = add_block(entries, here, name, now, days=days)
                 self.store.set_blocked(entries, version + 1)
             self.store.log("blocked_exit", exits=[here.get("hostname") or here["ip"]], ip=here["ip"],
                            accounts=refused, city=here.get("city"))
@@ -2171,6 +2222,11 @@ class Service:
                 return self.hunt_wait(now, "no other exit to move to", HUNT_BACKOFF_SECONDS, "hunt_backoff")
             self.after_move(now)
             self.hunt_moved(now)
+            counted = dict(self.store.hunt().get("moves_52x") or {})
+            for name in refused:
+                if name in self.only_52x:
+                    counted[name] = self.http52x_moves(name, now) + [now]
+            self.store.set_hunt({**self.store.hunt(), "moves_52x": counted})
             self.stop_event and self.stop_event.wait(DROP_AFTER_SECONDS)
             self.drop_streams(time.time())
             self.sync_blocked(settings, time.time())
@@ -2796,6 +2852,7 @@ class Service:
         if now - self.probe_at >= minutes * 60:
             self.probe_at = now
             self.run_probe(probe_accounts_for(self.current_accounts(now), settings.get("probe_skip")))
+            self.hunt_52x(settings, needed, now)
         if self.refused_streak >= needed:
             if len(self.refused_names) == 1 and self.probed > 1 and self.refused_names[0] not in self.canary_failed:
                 # One provider refusing while the others log in is that provider's signal, not
@@ -2805,11 +2862,27 @@ class Service:
             return [f"login refused in {self.refused_streak} checks in a row"]
         return []
 
+    def hunt_52x(self, settings, needed, now):
+        """Start a hunt for a local account whose login keeps answering 52x."""
+        if not settings["auto_switch"]:
+            return
+        for name, strikes in list(self.login_strikes.items()):
+            if (strikes >= needed and self.local_account(name)
+                    and len(self.http52x_moves(name, now)) < HTTP52_MAX_MOVES):
+                self.hunt_add(name)
+                self.refused_at[name] = now
+                del self.login_strikes[name]
+
     def run_probe(self, accounts):
         refused, names, unclear = [], [], False
         self.probed = len(accounts)
         for account in accounts:
             status = fetch_status(probe_url(account), account.user_agent)[0]
+            if status in REFUSED_STATUSES:
+                if time.time() - self.moved_at >= SLOT_HOLD_SECONDS:
+                    self.login_strikes[account.name] = self.login_strikes.get(account.name, 0) + 1
+            elif status not in (None, 503):
+                self.login_strikes.pop(account.name, None)
             if status in REFUSED_STATUSES:
                 refused.append(f"{account.name}: HTTP {status}")
                 names.append(account.name)
@@ -3355,7 +3428,7 @@ def tunnel_status(data_dir, config):
 
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.10"
+    version = "1.10.0.1"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property

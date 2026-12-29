@@ -1351,6 +1351,7 @@ class Hunt(unittest.TestCase):
         P.publish_blocked = lambda hosts, text: None
         P.drop_live = lambda accounts: 0
         P.read_proxy_status = lambda url: None
+        P.fetch_status = lambda url, agent: (200, b"")
         self.refused_until = 3
         P.ask_vod_check = lambda url, forget=False: {"checked": True, "refused": self.hosts < self.refused_until}
 
@@ -1372,6 +1373,72 @@ class Hunt(unittest.TestCase):
 
     def background(self):
         return self.s.vod_blocked({"port": 8091, "budget": 0.5, "background": True})
+
+    def test_520_login_fails_a_passing_title_check(self):
+        self.refused_until = 0
+        P.fetch_status = lambda url, agent: (520, b"")
+        self.assertFalse(self.s.verdict(self.s.accounts[0]))
+        self.s.moved_at = time.time()  # may be the slot hold of our own move
+        self.assertIsNone(self.s.verdict(self.s.accounts[0]))
+
+    def test_repeated_520_logins_start_a_hunt_even_with_playback_only(self):
+        P.fetch_status = lambda url, agent: (520, b"")
+        settings, start = self.s.settings(), time.time()
+        self.s.probe_accounts(settings, start)
+        self.assertFalse(self.s.store.hunt().get("accounts"))
+        self.s.probe_accounts(settings, start + 600)
+        self.assertEqual(self.s.store.hunt()["accounts"], ["Provider A"])
+
+    def test_520_after_a_move_is_no_strike_and_200_resets(self):
+        settings, start = self.s.settings(), time.time()
+        P.fetch_status = lambda url, agent: (520, b"")
+        self.s.moved_at = time.time()
+        self.s.probe_accounts(settings, start)
+        self.assertEqual(self.s.login_strikes, {})
+        self.s.moved_at = 0
+        self.s.probe_accounts(settings, start + 600)
+        P.fetch_status = lambda url, agent: (200, b"")
+        self.s.probe_accounts(settings, start + 1200)
+        self.assertEqual(self.s.login_strikes, {})
+
+    def notice(self):
+        return self.s.vod_blocked({"port": 8091, "budget": 0.5, "background": True, "kind": "http52x"})
+
+    def outage(self):
+        P.fetch_status = lambda url, agent: (520, b"")
+        self.refused_until = 0
+
+    def test_52x_notice_queues_a_hunt_without_moving(self):
+        self.outage()
+        self.assertFalse(self.notice()["moved"])
+        self.assertEqual(self.moves, [])
+        self.assertEqual(self.s.store.hunt()["accounts"], ["Provider A"])
+
+    def test_52x_outage_blocks_briefly_and_stops_after_three_moves(self):
+        self.outage()
+        self.notice()
+        self.run_for(900)
+        self.assertEqual(len(self.moves), P.HTTP52_MAX_MOVES)
+        self.assertEqual(self.s.store.hunt()["accounts"], [])
+        entries = self.s.store.blocked()[0]
+        self.assertEqual(len(entries), 3)
+        for entry in entries.values():
+            self.assertAlmostEqual(entry["expires"] - entry["at"], P.HTTP52_BLOCK_HOURS * 3600, delta=5)
+        self.assertIn("outage", self.notice()["detail"])
+        self.assertEqual(self.s.store.hunt()["accounts"], [])
+
+    def test_52x_notice_that_passes_the_login_does_not_move(self):
+        self.refused_until = 0
+        self.notice()
+        self.run_for(300)
+        self.assertEqual(self.moves, [])
+        self.assertEqual(self.s.store.hunt()["accounts"], [])
+
+    def test_403_refusal_still_blocks_for_30_days(self):
+        self.background()
+        self.run_for(600)
+        entry = self.s.store.blocked()[0]["host-0"]
+        self.assertAlmostEqual(entry["expires"] - entry["at"], P.BLOCK_DAYS * 86400, delta=5)
 
     def test_background_refusal_chains_moves_until_it_passes(self):
         self.assertFalse(self.background()["moved"])
