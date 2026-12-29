@@ -1,6 +1,6 @@
 {
   "name": "Gluetun AutoSwitch",
-  "version": "1.9.7",
+  "version": "1.10",
   "manifest_version": 1,
   "capabilities": ["persistent_service", "network_listener", "outbound_network", "proxy_internals"],
   "description": "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, or a scheduled speed test falls below your minimums. Exits a provider refused are kept off for 30 days.",
@@ -254,6 +254,36 @@
       "input_type": "password",
       "default": "",
       "help_text": "The key of a role in Gluetun's auth config that lists GET and PUT /v1/vpn/settings. Leave empty only if Gluetun's control server needs no key."
+    },
+    {
+      "id": "tunnel_b_url",
+      "label": "Second tunnel: Gluetun URL",
+      "type": "string",
+      "default": "",
+      "help_text": "Control server of a second Gluetun with its own exit. Leave the four Second tunnel fields empty to use one tunnel."
+    },
+    {
+      "id": "tunnel_b_api_key",
+      "label": "Second tunnel: API key",
+      "type": "string",
+      "input_type": "password",
+      "default": "",
+      "help_text": "Key of the second Gluetun's control server."
+    },
+    {
+      "id": "tunnel_b_proxy",
+      "label": "Second tunnel: proxy URL",
+      "type": "string",
+      "input_type": "password",
+      "default": "",
+      "help_text": "The second Gluetun's HTTP proxy, as http://user:password@host:8888."
+    },
+    {
+      "id": "tunnel_b_accounts",
+      "label": "Second tunnel: accounts",
+      "type": "string",
+      "default": "",
+      "help_text": "M3U account names that use the second tunnel, comma separated. M3U Failover must send them through the same proxy (egress)."
     },
     {
       "id": "speedtest",

@@ -2480,5 +2480,104 @@ class VodSlow(unittest.TestCase):
         self.assertEqual(P.proven_exits(e, 20, account="a"), {"x"})
 
 
+class SecondTunnel(unittest.TestCase):
+    """1.10: a second Gluetun for some accounts. Per tunnel state, and never a move of the
+    other tunnel."""
+    ACC = [P.Account("Live", "http://127.0.0.1:8090", "u", "p", "ua"),
+           P.Account("Vod", "http://127.0.0.1:8092", "u", "p", "ua")]
+    CFG = {"tunnel_b_url": "http://10.0.0.2:8000", "tunnel_b_api_key": "k2",
+           "tunnel_b_proxy": "http://user:pw@10.0.0.2:8888", "tunnel_b_accounts": "vod"}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.main = P.Service({"data_dir": self.dir.name, "settings": dict(self.CFG)})
+        self.main.accounts, self.main.accounts_at = self.ACC, time.time()
+        self.b = P.TunnelService(self.main, P.TUNNEL_NAME, P.tunnel_config(self.CFG))
+        self.b.accounts, self.b.accounts_at = self.ACC, time.time()
+        self.main.tunnels = {P.TUNNEL_NAME: self.b}
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_incomplete_settings_keep_one_tunnel(self):
+        for key in self.CFG:
+            if key != "tunnel_b_api_key":
+                self.assertIsNone(P.tunnel_config({**self.CFG, key: ""}))
+        self.assertIsNone(P.tunnel_config({**self.CFG, "tunnel_b_proxy": "nonsense"}))
+        single = P.Service({"data_dir": self.dir.name, "settings": {}})
+        single.accounts, single.accounts_at = self.ACC, time.time()
+        self.assertEqual(len(single.current_accounts(time.time())), 2)
+        self.assertTrue(single.mine_profile("7"))
+
+    def test_accounts_split(self):
+        self.assertEqual([a.name for a in self.main.current_accounts(time.time())], ["Live"])
+        self.assertEqual([a.name for a in self.b.current_accounts(time.time())], ["Vod"])
+        self.assertTrue(self.main.store.keeps("Live") and not self.main.store.keeps("Vod"))
+        self.assertTrue(self.b.store.keeps("Vod") and not self.b.store.keeps("Live"))
+
+    def test_state_is_per_tunnel(self):
+        now = time.time()
+        self.b.store.set_blocked(P.add_block({}, HERE, "Vod", now), 1)
+        self.b.store.add_switch(now)
+        self.assertEqual(self.main.store.blocked()[0], {})
+        self.assertEqual(self.main.store.switches(), [])
+        self.assertEqual(self.b.settings()["gluetun_url"], "http://10.0.0.2:8000")
+        self.assertEqual(self.b.settings()["gluetun_api_key"], "k2")
+        self.assertEqual(self.main.settings()["gluetun_url"], P.DEFAULTS["gluetun_url"])
+
+    def test_requests_go_to_their_tunnel(self):
+        self.assertIs(self.main.owner_of({"port": 8092, "account": "vod"}), self.b)
+        self.assertIs(self.main.owner_of({"port": 8090}), self.main)
+        self.assertIs(self.main.owner_of({"account": "Vod"}), self.b)
+        self.assertIs(self.main.owner_of({"account": "Live"}), self.main)
+
+    def test_log_lines_and_streams_of_the_other_tunnel_are_ignored(self):
+        self.main.vod_accounts = self.b.vod_accounts = {"1": "Live", "2": "Vod"}
+        self.assertEqual([self.main.mine_profile(p) for p in ("1", "2", None)], [True, False, True])
+        self.assertEqual([self.b.mine_profile(p) for p in ("1", "2", None)], [False, True, False])
+
+    def test_proxy_only_for_the_extra_tunnel(self):
+        self.assertEqual(P.route_proxy(), "")
+        with P.routed(self.b.proxy):
+            connection = P.tunnel_connection("speed.example", 443, 5, https=True)
+            self.assertEqual((connection.host, connection.port, connection._tunnel_host),
+                             ("10.0.0.2", 8888, "speed.example"))
+            self.assertIn("Proxy-Authorization", connection._tunnel_headers)
+        self.assertEqual(P.route_proxy(), "")
+        self.assertEqual(P.tunnel_connection("speed.example", 443, 5).host, "speed.example")
+
+    def test_a_dead_proxy_gives_no_reading_instead_of_the_main_exit(self):
+        with P.routed("http://127.0.0.1:1"):
+            self.assertIn("error", P.exit_info(timeout=2))
+            self.assertIsNone(P.connect_ms("127.0.0.1", 9, tries=1))
+
+    def test_a_move_closes_only_its_own_streams(self):
+        saved = P.load_accounts, P.close_streams, P.refusal_pause, P.CLOSE_SETTLE_SECONDS
+        closed = []
+        P.load_accounts = lambda: self.ACC
+        P.close_streams = lambda accounts: closed.append([a.name for a in accounts]) or 0
+        P.refusal_pause = lambda url: ""
+        try:
+            P.close_before_move(self.b.store)
+            P.close_before_move(self.main.store)
+        finally:
+            P.load_accounts, P.close_streams, P.refusal_pause, P.CLOSE_SETTLE_SECONDS = saved
+        self.assertEqual(closed, [["Vod"], ["Live"]])
+
+    def test_vod_refusal_moves_only_its_tunnel(self):
+        moves = []
+        saved = P.switch_exit, P.exit_info
+        P.switch_exit = lambda settings, store, **kw: moves.append((settings["gluetun_url"], P.route_proxy())) or "x"
+        P.exit_info = lambda timeout=10: {"ip": "1.2.3.4", "hostname": "h", "city": "c"}
+        self.b.context["settings"] = {**self.CFG, "auto_switch": True, "vod_block_switch": True}
+        try:
+            self.b.vod_blocked({"port": 8092, "title": "t", "budget": 0.5})
+        finally:
+            P.switch_exit, P.exit_info = saved
+        self.assertEqual(moves, [("http://10.0.0.2:8000", self.b.proxy)])
+        self.assertEqual(self.main.store.blocked()[0], {})
+        self.assertTrue(self.b.store.blocked()[0])
+
+
 if __name__ == "__main__":
     unittest.main()

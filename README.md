@@ -16,7 +16,7 @@ See [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover
 
 Copy this repository's files into `/data/plugins/gluetun_autoswitch` in your Dispatcharr data folder, then enable **Gluetun AutoSwitch** on the Plugins page.
 
-Or download `gluetun_autoswitch-1.9.6.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
+Or download `gluetun_autoswitch-1.10.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
 
 ## Use
 
@@ -43,6 +43,21 @@ apikey = "your-long-random-key"
 Put the same key in **Gluetun API key** in the plugin settings.
 
 Keep this key private: `GET /v1/vpn/settings` returns your VPN private key. For the same reason, don't allow these routes with `auth = "none"` or a default role of `none` unless only trusted containers can reach Gluetun's control server.
+
+## Second tunnel (optional)
+
+Some accounts can use their own exit. Run a second Gluetun with its HTTP proxy on, send those accounts through it with [M3U Failover](https://github.com/Brxdy22/Dispatcharr-M3U-Failover) 1.6 or later (`egress`), and fill in the four **Second tunnel** settings:
+
+| Setting | Example |
+|---|---|
+| Second tunnel: Gluetun URL | `http://<gluetun-b-ip>:8000` |
+| Second tunnel: API key | the second Gluetun's control server key |
+| Second tunnel: proxy URL | `http://<user>:<password>@<gluetun-b-ip>:8888` |
+| Second tunnel: accounts | M3U account names, comma separated |
+
+Each tunnel is then handled on its own: exit, checks, limits, blocked exits and moves. A move on one never closes streams of the other. Accounts not listed stay on the main tunnel. Leave the fields empty to use one tunnel.
+
+The second Gluetun needs its own WireGuard key, a control server role as under [Gluetun API key](#gluetun-api-key), and no published ports. A complete example is in [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover-Stack).
 
 ## Notes
 

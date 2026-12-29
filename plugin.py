@@ -26,6 +26,8 @@ the settings are never logged or written to disk. Measured against a real Gluetu
 null leaves a field as it was, only [] clears it, and a selection equal to the
 current one answers 200 "settings left unchanged" without reconnecting.
 """
+import base64
+import contextlib
 import http.client
 import http.server
 import ipaddress
@@ -56,6 +58,10 @@ REJECT_CODE_OPTIONS = [401, 403, 451, 502, 504, *range(520, 528), 530]
 
 DEFAULTS = {
     "auto_switch": False,
+    "tunnel_b_url": "",
+    "tunnel_b_api_key": "",
+    "tunnel_b_proxy": "",
+    "tunnel_b_accounts": "",
     "notify_exit_events": True,
     "playback_only": True,
     "fail_seconds": 30,
@@ -351,11 +357,88 @@ def feed_of(url):
     return urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
 
 
+# ---------------------------------------------------------------- extra tunnel (1.10)
+# DESIGN (wiki second-tunnel-plan): the main Gluetun ("gluetun-a") serves every account except
+# those listed for the extra one ("gluetun-b", a second instance with its own exit). The extra
+# tunnel is a TunnelService: a second Service with its own Store folder (switches, blocked list,
+# health, hunt, VOD move, speed are all per tunnel; the old files stay the main tunnel's), its
+# own Gluetun control URL and key, and every measurement of that exit sent through that
+# Gluetun's HTTP proxy. The proxy is held per thread (routed) so the measuring functions keep
+# their signatures. NEVER add a fallback that drops the proxy: the reading would then describe
+# the other tunnel and move the wrong one. m3u-failover, Gluetun control servers and Mullvad's
+# server list are local or tunnel independent and are asked directly.
+TUNNEL_NAME = "gluetun-b"
+_ROUTE = threading.local()
+
+
+def route_proxy():
+    return getattr(_ROUTE, "proxy", "")
+
+
+@contextlib.contextmanager
+def routed(proxy):
+    old = route_proxy()
+    _ROUTE.proxy = proxy
+    try:
+        yield
+    finally:
+        _ROUTE.proxy = old
+
+
+def open_url(request, timeout):
+    """urlopen through this thread's tunnel. Local addresses are never proxied."""
+    proxy = route_proxy()
+    url = request if isinstance(request, str) else request.full_url
+    if not proxy or urllib.parse.urlsplit(url).hostname in LOCAL_HOSTS:
+        return urllib.request.urlopen(request, timeout=timeout)
+    handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    return urllib.request.build_opener(handler).open(request, timeout=timeout)
+
+
+def tunnel_connection(host, port, timeout, https=False):
+    kind = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    proxy = route_proxy()
+    if not proxy:
+        return kind(host, port, timeout=timeout)
+    parts = urllib.parse.urlsplit(proxy)
+    connection = kind(parts.hostname, parts.port, timeout=timeout)
+    headers = {}
+    if parts.username:
+        login = f"{urllib.parse.unquote(parts.username)}:{urllib.parse.unquote(parts.password or '')}"
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(login.encode()).decode()
+    connection.set_tunnel(host, port or (443 if https else 80), headers=headers)
+    return connection
+
+
+def tunnel_config(settings):
+    """The extra tunnel's settings, or None while any of them is missing: then every account
+    stays with the main tunnel, as before 1.10."""
+    url = str(settings.get("tunnel_b_url") or "").strip()
+    proxy = str(settings.get("tunnel_b_proxy") or "").strip()
+    accounts = frozenset(parse_exits(settings.get("tunnel_b_accounts")))
+    if not (url and proxy and accounts):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(proxy)
+        if parts.scheme != "http" or not parts.hostname or not parts.port:
+            return None
+    except ValueError:
+        return None
+    return {"url": url, "proxy": proxy, "accounts": accounts,
+            "api_key": str(settings.get("tunnel_b_api_key") or "").strip()}
+
+
+def tunnel_dir(data_dir, name=TUNNEL_NAME):
+    path = os.path.join(data_dir, "tunnels", name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def fetch_status(url, agent):
     """(status, start of an error body). The stream is closed unread if it opens."""
     request = urllib.request.Request(url, headers={"User-Agent": agent} if agent else {})
     try:
-        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
+        with open_url(request, PROBE_TIMEOUT) as response:
             return response.status, b""
     except urllib.error.HTTPError as error:
         return error.code, error.read(BLOCK_CHECK_BYTES) or b""
@@ -851,7 +934,7 @@ def measure_download(seconds=SPEED_DOWN_SECONDS):
     meter = RateMeter()
     try:
         while meter.elapsed() < seconds:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with open_url(request, 15) as response:
                 while meter.elapsed() < seconds:
                     chunk = response.read(SPEED_CHUNK)
                     if not chunk:
@@ -872,7 +955,7 @@ def upload_mbps(rounds):
 def measure_upload():
     """Times each upload to the server's reply. Timing send() alone reads about twice the
     real speed (measured), because it only proves the data reached a local buffer."""
-    connection = http.client.HTTPSConnection(SPEED_HOST, timeout=15)
+    connection = tunnel_connection(SPEED_HOST, 443, 15, https=True)
     body = b"0" * SPEED_UP_BYTES
     headers = {"User-Agent": "gluetun-autoswitch", "Content-Type": "application/octet-stream"}
     rounds = []
@@ -899,8 +982,15 @@ def connect_ms(host, port, tries=3):
     for _ in range(tries):
         started = time.monotonic()
         try:
-            socket.create_connection((host, port), timeout=5).close()
-        except OSError:
+            if route_proxy():  # through the extra tunnel: time until its proxy reaches the host
+                connection = tunnel_connection(host, port, 5)
+                try:
+                    connection.connect()
+                finally:
+                    connection.close()
+            else:
+                socket.create_connection((host, port), timeout=5).close()
+        except (OSError, http.client.HTTPException):
             continue
         taken = (time.monotonic() - started) * 1000
         best = taken if best is None else min(best, taken)
@@ -986,7 +1076,8 @@ def close_streams(accounts):
 def close_before_move(store):
     """Never stands in the way of the move itself."""
     try:
-        accounts = load_accounts()
+        keeps = getattr(store, "keeps", None)  # a move closes only its own tunnel's streams
+        accounts = [a for a in load_accounts() if keeps is None or keeps(a.name)]
         # A 403 pause that began on the old exit says nothing about the next one.
         store.set_paused_before({
             a.server_url: refusal_pause(a.server_url) for a in accounts
@@ -1193,7 +1284,7 @@ def exit_info(timeout=10):
     """The exit as Mullvad sees it. The hostname is the server's name in Gluetun's list,
     while the address differs from the server addresses listed there."""
     try:
-        with urllib.request.urlopen(EXIT_CHECK_URL, timeout=timeout) as response:
+        with open_url(EXIT_CHECK_URL, timeout) as response:
             data = json.loads(response.read())
         return {
             "ip": data.get("ip"), "city": data.get("city"), "mullvad": data.get("mullvad_exit_ip"),
@@ -1448,6 +1539,8 @@ class Store:
     """The journal and switch times, shared by the service and the action buttons."""
 
     notify = True
+    label = ""  # set for the extra tunnel; shown in its toasts
+    keeps = None  # account name -> is it this tunnel's; None means every account
 
     def __init__(self, data_dir):
         self.journal_path = os.path.join(data_dir, "journal.jsonl")
@@ -1570,7 +1663,8 @@ class Store:
             try:
                 toast = exit_toast(event, details)
                 if toast:
-                    send_exit_toast(*toast)
+                    title = f"{toast[0]} ({self.label})" if self.label else toast[0]
+                    send_exit_toast(title, toast[1])
             except Exception as error:  # a toast must never break switching
                 logger.warning("Gluetun AutoSwitch: toast failed: %s", error)
 
@@ -1664,6 +1758,12 @@ def switch_exit(settings, store, cause, left=None, account=None):
 
 
 class Service:
+    """The monitor of one tunnel. On its own it is the main tunnel and every account; see
+    TunnelService for the extra one."""
+
+    proxy = ""  # this tunnel's HTTP proxy; the main tunnel needs none
+    parent = None
+
     def __init__(self, context):
         self.context = context
         self.store = Store(context["data_dir"])
@@ -1715,6 +1815,70 @@ class Service:
         self.refused_at = {}  # account -> last time it answered a VOD with a refusal; kept over moves
         self.busy = False  # playback that works is open: a hunt waits
         self.dead_strikes, self.watchdog_at, self.quiet_until = 0, 0.0, 0.0
+        self.tunnels = {}  # name -> TunnelService; only the main one has any
+        self.tunnel_cfg = None
+        self.store.keeps = self.mine
+
+    # ---- which accounts are this tunnel's
+
+    def mine(self, name):
+        name = str(name or "").strip().lower()
+        return not any(name in tunnel.names for tunnel in self.tunnels.values())
+
+    def partitioned(self):
+        return bool(self.tunnels or self.parent)
+
+    def mine_profile(self, profile):
+        """A playing stream counts for the tunnel its account uses; unknown ones for the main."""
+        if not self.partitioned():
+            return True
+        name = self.vod_account(profile)
+        return self.parent is None if name is None else self.mine(name)
+
+    def mine_url(self, url):
+        if not self.partitioned():
+            return True
+        return any(url.startswith(a.server_url.rstrip("/") + "/") for a in self.current_accounts(time.time()))
+
+    def tunnel_for(self, name):
+        """The Service of the tunnel that account name uses."""
+        root = self.parent or self
+        return next((t for t in root.tunnels.values() if t.mine(name)), root)
+
+    def owner_of(self, request):
+        """Which tunnel a request on the listener is about: by m3u-failover port, else by name."""
+        if not self.tunnels:
+            return self
+        port = str(request.get("port") or "")
+        name = str(request.get("account") or "")
+        self.current_accounts(time.time())
+        for account in self.accounts:
+            parts = urllib.parse.urlsplit(account.server_url)
+            if parts.hostname in LOCAL_HOSTS and port and str(parts.port or "") == port:
+                return self.tunnel_for(account.name)
+        return next((t for t in self.tunnels.values() if t.mine(name) or
+                     any(n[:80] == name for n in t.names)), self)
+
+    def sync_tunnels(self, settings):
+        """Starts, replaces or stops the extra tunnel's monitor to match the settings."""
+        config = tunnel_config(settings)
+        if config == self.tunnel_cfg:
+            return
+        self.stop_tunnels()
+        self.tunnel_cfg = config
+        if not config:
+            return
+        tunnel = TunnelService(self, TUNNEL_NAME, config)
+        self.tunnels = {TUNNEL_NAME: tunnel}
+        tunnel.thread = threading.Thread(target=tunnel.run, args=(tunnel.stop_event,),
+                                         name=f"gluetun_autoswitch_{TUNNEL_NAME}", daemon=True)
+        tunnel.thread.start()
+        self.store.log("tunnel_on", tunnel=TUNNEL_NAME, accounts=sorted(config["accounts"]))
+
+    def stop_tunnels(self):
+        for tunnel in self.tunnels.values():
+            tunnel.stop_event.set()
+        self.tunnels, self.tunnel_cfg = {}, None
 
     def note_health(self, settings, account, here, ok, now):
         """One result for this account on this exit, kept HEALTH_DAYS to rank later picks."""
@@ -1738,11 +1902,14 @@ class Service:
         self.store.log("started")
         while not stop_event.is_set():
             try:
+                # Before listening: a request must never reach the wrong tunnel.
+                self.sync_tunnels(self.settings())
                 self.listen()
                 self.tick(stop_event)
             except Exception:
                 logger.exception("Gluetun AutoSwitch tick failed")
             stop_event.wait(TICK_SECONDS)
+        self.stop_tunnels()
         if self.listener:
             self.listener.shutdown()
             self.listener.server_close()
@@ -2059,6 +2226,11 @@ class Service:
                 blocked.update(entry.get("accounts") or ())
         usable = []
         for name in names[:20]:
+            owner = self.tunnel_for(str(name)) if self.partitioned() else self
+            if owner is not self:  # another tunnel's account: judged on that tunnel's exit
+                with routed(owner.proxy):
+                    usable.extend(owner.usable_others([name], owner.current_exit(now), now))
+                continue
             account = known.get(str(name)[:80])
             if account is None or (account.name not in blocked and not self.refusing(account, now)):
                 usable.append(name)
@@ -2073,8 +2245,12 @@ class Service:
         for entry in active_blocks(self.store.blocked()[0], now).values():
             if here.get("ip") and entry.get("ip") == here["ip"]:
                 blocked.update(entry.get("accounts") or ())
-        return [a.name[:80] for a in self.current_accounts(now)
-                if a.name in blocked or self.refusing(a, now)]
+        names = [a.name[:80] for a in self.current_accounts(now)
+                 if a.name in blocked or self.refusing(a, now)]
+        for tunnel in self.tunnels.values():
+            with routed(tunnel.proxy):
+                names += tunnel.refused_accounts()
+        return names
 
     def vod_slow(self, request):
         """Zapp's watched VOD is stalling or runs under its bitrate. Moves once, and only
@@ -2594,10 +2770,10 @@ class Service:
         window = float(settings["reject_window_minutes"]) * 60
         for line in lines:
             refusal = parse_rejection(line, REFUSED_CODES)
-            if refusal:
+            if refusal and self.mine(refusal[0]):
                 self.refused_at[refusal[0]] = now
             found = parse_rejection(line, codes)
-            if found:
+            if found and self.mine(found[0]):
                 self.rejections.add(found[0], now)
                 self.store.log("rejected", account=found[0], status=found[1])
         return self.rejections.counts(now, window)
@@ -2606,7 +2782,9 @@ class Service:
         if now - self.accounts_at >= ACCOUNTS_REFRESH_SECONDS:
             self.accounts = load_accounts()
             self.accounts_at = now
-        return self.accounts
+        if not self.partitioned():
+            return self.accounts
+        return [a for a in self.accounts if self.mine(a.name)]
 
     def probe_accounts(self, settings, now):
         """Polite causes from the login check, which costs no stream connection."""
@@ -2653,7 +2831,7 @@ class Service:
 
     def check_blocked(self, lines, now):
         """Polite causes from 403s on our own accounts that carry Cloudflare's block page."""
-        new = [url for url in refused_urls(lines) if url not in self.blocked]
+        new = [url for url in refused_urls(lines) if url not in self.blocked and self.mine_url(url)]
         if new:
             self.store.log("forbidden", feeds=[feed_of(url) for url in new])
         self.block_seen = {u: t for u, t in self.block_seen.items() if now - t < BLOCK_FEED_SECONDS}
@@ -2711,6 +2889,8 @@ class Service:
         readings, seen = [], set()
         for key in redis.scan_iter("live:channel:*:metadata", count=200):
             channel = _text(key).split(":")[2]
+            if self.partitioned() and not self.mine_profile(_text(redis.hget(key, "m3u_profile")) or None):
+                continue
             seen.add(channel)
             if not redis.scard(RedisKeys.clients(channel)):
                 self.live.pop(channel, None)
@@ -2744,6 +2924,8 @@ class Service:
             session = _text(key).split(":", 1)[1]
             state = {_text(a): _text(b) for a, b in redis.hgetall(key).items()}
             if int(state.get("active_streams") or 0) < 1:
+                continue
+            if not self.mine_profile(state.get("m3u_profile_id")):
                 continue
             seen.add(session)
             required = self.required_rate(session, state)
@@ -2839,6 +3021,64 @@ class Service:
             self.store.log(event, **details)
 
 
+class TunnelService(Service):
+    """The extra tunnel (gluetun-b). Same rules as the main one, over its own accounts, exit,
+    state folder and Gluetun. It has no listener (the main one hands requests over) and no
+    settings-form fields: its blocked exits show in Check status, not the multiselect."""
+
+    def __init__(self, parent, name, config):
+        context = {**parent.context, "data_dir": tunnel_dir(parent.context["data_dir"], name)}
+        super().__init__(context)
+        self.parent, self.name, self.config = parent, name, config
+        self.proxy, self.names = config["proxy"], config["accounts"]
+        self.store.label = name
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.accounts, self.accounts_at = [], 0.0
+
+    def mine(self, name):
+        return str(name or "").strip().lower() in self.names
+
+    def settings(self):
+        return {**super().settings(), "gluetun_url": self.config["url"],
+                "gluetun_api_key": self.config["api_key"]}
+
+    def run(self, stop_event):
+        self.store.log("started", tunnel=self.name)
+        while not stop_event.is_set():
+            try:
+                with routed(self.proxy):
+                    self.tick(stop_event)
+            except Exception:
+                logger.exception("Gluetun AutoSwitch: %s tick failed", self.name)
+            stop_event.wait(TICK_SECONDS)
+        self.store.log("stopped", tunnel=self.name)
+
+    def vod_blocked(self, request):
+        with routed(self.proxy):
+            return super().vod_blocked(request)
+
+    def vod_slow(self, request):
+        with routed(self.proxy):
+            return super().vod_slow(request)
+
+    def after_reply(self, answer):
+        with routed(self.proxy):
+            super().after_reply(answer)
+
+    def sync_blocked(self, settings, now):
+        with self.store.blocked_lock:
+            entries, version = self.store.blocked()
+            active = active_blocks(entries, now)
+            if active.keys() != entries.keys():
+                self.store.log("unblocked", exits=sorted(set(entries) - set(active)), detail="time is up")
+                self.store.set_blocked(active, version + 1)
+        return active
+
+    def sync_speed(self, settings):
+        pass  # the form's speed box shows the main tunnel
+
+
 def close_in_child():
     """A worker forked while the port is open inherits it, keeps it after the service stops,
     and leaves m3u-failover connecting to a socket nobody answers."""
@@ -2880,20 +3120,26 @@ def block_handler(service):
             self.reply({"service": "gluetun_autoswitch", "path": BLOCK_PATH})
 
         def do_POST(self):
+            target = service
             routes = {BLOCK_PATH: service.vod_blocked, SLOW_PATH: service.vod_slow}
             if self.path not in routes:
                 return self.reply({"moved": False, "detail": "unknown path"})
             try:
                 length = min(int(self.headers.get("Content-Length") or 0), 4096)
                 request = json.loads(self.rfile.read(length) or b"{}")
-                answer = routes[self.path](request if isinstance(request, dict) else {})
+                request = request if isinstance(request, dict) else {}
+                owner = getattr(service, "owner_of", None)
+                target = owner(request) if owner else service
+                if target is not service:
+                    routes = {BLOCK_PATH: target.vod_blocked, SLOW_PATH: target.vod_slow}
+                answer = routes[self.path](request)
             except Exception as error:
                 logger.exception("Gluetun AutoSwitch: VOD request failed")
                 answer = {"moved": False, "detail": f"error: {type(error).__name__}"}
             try:
                 self.reply(answer)
             finally:
-                service.after_reply(answer)
+                target.after_reply(answer)
 
     return Handler
 
@@ -3091,9 +3337,25 @@ def watch_requests():
     request_started.connect(refresh_lists, weak=False, dispatch_uid=LIST_LISTENER)
 
 
+def tunnel_status(data_dir, config):
+    """Check status for the extra tunnel: its monitor, exit (through its proxy) and blocks."""
+    store = Store(tunnel_dir(data_dir))
+    status = store.status()
+    with routed(config["proxy"]):
+        here = exit_info()
+    entries, version = store.blocked()
+    return {
+        "running": time.time() - float(status.get("at") or 0) < 60,
+        "accounts": sorted(config["accounts"]), "exit": here,
+        "blocked_exits": render_blocks(active_blocks(entries, time.time()), version).splitlines(),
+        "hunting": status.get("hunting", []), "streams": status.get("streams", []),
+        "recent": store.recent(5),
+    }
+
+
 class Plugin:
     name = "Gluetun AutoSwitch"
-    version = "1.9.7"
+    version = "1.10"
     description = "Moves Gluetun to another VPN exit when a stream stays too slow, a provider keeps rejecting VOD or refuses it on this exit, a login is refused, a live source shows Cloudflare's block page, a scheduled speed test falls below your minimums, or a new exit fails the quick test that follows every switch. Exits a provider refused are kept off for 30 days."
 
     @property
@@ -3108,6 +3370,10 @@ class Plugin:
         context = context or {}
         settings = {**DEFAULTS, **(context.get("settings") or {})}
         store = Store(context["data_dir"])
+        extra = tunnel_config(settings)
+        if extra:  # the buttons act on the main tunnel
+            store.keeps = lambda name: str(name).strip().lower() not in extra["accounts"]
+        main_accounts = lambda: [a for a in load_accounts() if store.keeps is None or store.keeps(a.name)]
         if action == "status":
             status = store.status()
             countries, cities, hostnames = Gluetun(settings["gluetun_url"], settings.get("gluetun_api_key")).selection()
@@ -3130,12 +3396,17 @@ class Plugin:
                 "blocked_sources": status.get("blocked_sources", []),
                 "exit_health": render_health(store.health(), time.time()),
                 "recent": store.recent(),
+                **({"tunnels": {TUNNEL_NAME: tunnel_status(context["data_dir"], extra)}} if extra else {}),
             }
         if action == "clear_blocked":
             with store.blocked_lock:
                 entries, version = store.blocked()
                 store.set_blocked({}, version + 1)
             publish_blocked([], render_blocks({}, version + 1))
+            if extra:
+                other = Store(tunnel_dir(context["data_dir"]))
+                with other.blocked_lock:
+                    other.set_blocked({}, other.blocked()[1] + 1)
             store.log("unblocked", exits=sorted(entries), detail="cleared by the user")
             return {"status": "ok", "message": f"Cleared {len(entries)} blocked exit(s). Refresh the page."}
         if action == "change_exit":
@@ -3150,14 +3421,14 @@ class Plugin:
                 now_at = exit_info()
                 if now_at.get("ip") and now_at["ip"] != before:
                     store.log("exit", **now_at)
-                    store.log("dropped_live", streams=drop_live(load_accounts()))
+                    store.log("dropped_live", streams=drop_live(main_accounts()))
                     return {"status": "ok", "message": f"Moved to {now_at.get('city')} ({now_at['ip']})."}
             if now_at.get("ip"):
                 store.log("not_moved", detail="the exit address did not change")
                 return {"status": "error", "message": f"Reconnected to {target}, but on the same exit address. Press again."}
             return {"status": "error", "message": f"Asked for {target}, but the tunnel is not back yet. See Check status."}
         if action == "speed_test":
-            text = run_speed_test(store, load_accounts(), settings)["text"]
+            text = run_speed_test(store, main_accounts(), settings)["text"]
             publish_speed(text)
             return {"status": "ok", "message": text}
         if action == "ask_provider":
